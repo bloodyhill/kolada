@@ -4,6 +4,13 @@ What changed in each Kolada release, newest first.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-29
+
+### Fixed
+- A picture in Beam opens full size in Kolada, and Beam comes back as it was.
+- Pictures saved from Beam keep the right extension.
+- Linux: pairing works on networks where IPv6 goes nowhere, and says when it can't reach the other device.
+
 ## [0.5.0] - 2026-11-09
 
 ### Added

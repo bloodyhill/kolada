@@ -975,6 +975,15 @@ impl Engine {
             None
         };
         let blob = picture.as_ref().map(|p| p.blob);
+        // A picture of its own is named for its type, whatever it was sent
+        // as ("Picture" from an app before 0.5.1): what opens or saves it
+        // knows what it is; so is one beamed with others (it goes with a
+        // picture). One a note embeds keeps the note's name for it.
+        let with_picture = |n: &ItemId| self.cards.iter().any(|c| c.id == *n && c.kind == Kind::Picture);
+        let text = match &picture {
+            Some(p) if p.note.as_ref().is_none_or(with_picture) => kolada_core::files::picture_named_as(&text, &p.mime),
+            _ => text,
+        };
         self.cards.push(Card { id, from, at, kind, text, title, read: false, copied: false, mine: false, lost: false, picture, source, saved: None });
         self.trim();
         self.events.push(Event::Arrived(id));
@@ -1566,7 +1575,10 @@ impl Engine {
                 // The first that goes holds the rest.
                 let mut first = None;
                 for p in pictures {
-                    let id = self.send_picture(p.bytes, p.mime, p.name, p.width, p.height, p.thumb, to, first, now);
+                    // Each named for what it is, the rest as the first: no
+                    // note embeds them by name.
+                    let name = kolada_core::files::picture_named(&p.name, &p.bytes);
+                    let id = self.send_picture(p.bytes, p.mime, name, p.width, p.height, p.thumb, to, first, now);
                     first = first.or(id);
                 }
                 return first;
@@ -1639,6 +1651,9 @@ impl Engine {
             return None;
         }
         let (card, blob, key): (ItemId, ItemId, [u8; 32]) = (random(), random(), random());
+        // Named for what it is (its first bytes say), unless a note embeds
+        // it by the name it has.
+        let name = if note.is_none() { kolada_core::files::picture_named(&name, &bytes) } else { name };
         let sealed = seal_stream(&key, &blob_aad(&blob), &bytes);
         let picture = Picture { blob, key, mime, name: name.clone(), size: bytes.len() as u64, width, height, thumb, note };
         let me = self.keys.me.id();

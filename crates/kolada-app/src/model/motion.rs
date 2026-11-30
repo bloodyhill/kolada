@@ -137,14 +137,20 @@ impl Model {
             || self.beam_check_moving()
             || self.lightbox.as_ref().is_some_and(|l| l.moving())
             || self.grid_moving()
-            || self.folding().is_some()
+            // Rows folding, until a step finds them settled and lets go.
+            || self.ui.fold.is_some()
             || self.ui.front.moving()
     }
 
     /// How far the rows of the switch last pressed are open, while they fold.
     pub(super) fn folding(&self) -> Option<(kolada_ui::scene::Setting, f32)> {
+        self.folding_at(Instant::now())
+    }
+
+    /// The same at `now`.
+    pub(super) fn folding_at(&self, now: Instant) -> Option<(kolada_ui::scene::Setting, f32)> {
         let (s, at, opening) = self.ui.fold?;
-        kolada_ui::chrome::folding(at.elapsed().as_secs_f32(), opening).map(|t| (s, t))
+        kolada_ui::chrome::folding(now.saturating_duration_since(at).as_secs_f32(), opening).map(|t| (s, t))
     }
 
     /// When something next has to happen by the clock while nothing moves

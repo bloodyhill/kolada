@@ -84,9 +84,9 @@ pub enum QuickDo {
     /// takes them (Explorer, Finder, a chat app paste them all); else the
     /// first as a picture.
     CopyFiles(Vec<(String, Vec<u8>)>),
-    /// Open this file in the system's viewer (a picture, full size): the
-    /// shell writes it among the app's own files, never the vault.
-    OpenFile { name: String, bytes: Vec<u8> },
+    // No "open in the system's viewer": a picture opens full size in the
+    // window's own (`kolada_ui::lightbox`), and nothing is handed to
+    // another app.
 }
 
 /// What is on the clipboard, as the shell reads it.
@@ -180,6 +180,9 @@ struct Ready2 {
 enum Made {
     Staged { n: u64, jpeg: Vec<u8>, pixels: Arc<Pixels>, width: u32, height: u32 },
     Card { id: kolada_sync::ItemId, pixels: Arc<Pixels> },
+    /// A picture opened full size, decoded at the size it shows, upright
+    /// (None: it couldn't be decoded).
+    Viewed { id: kolada_sync::ItemId, pixels: Option<Arc<Pixels>> },
 }
 
 /// A device as the popup knows it: id, name, how it is drawn
@@ -255,6 +258,16 @@ pub(super) struct Quick {
     /// (`quick_access_controls`), and its size (DIPs).
     kept: Option<scene::Scene>,
     size: (f32, f32),
+    /// A beamed picture open full size in the window (`kolada_ui::lightbox`),
+    /// by its card; and the one being decoded (a repeat tap starts no
+    /// other). Its full-size pixels live in the lightbox alone.
+    viewing: Option<kolada_sync::ItemId>,
+    decoding_view: Option<kolada_sync::ItemId>,
+    /// The popup was put by for it (hidden, nothing let go), and comes back
+    /// as it was, with the keys, once the picture is put back (`reopen`:
+    /// due on the next `quick_events`).
+    aside: bool,
+    reopen: bool,
     /// The button went down in the send field: a drag selects.
     draft_held: bool,
     /// Search in Beam: what is typed while it is open (`cards` then holds
@@ -631,6 +644,13 @@ impl Model {
     pub fn quick_events(&mut self) -> Vec<QuickDo> {
         self.quick_thumbs();
         let mut dos = Vec::new();
+        // A picture opened from the popup was put back: the popup comes
+        // back as it was (its scroll, its cards, what was typed), with the
+        // keys.
+        if std::mem::take(&mut self.quick.reopen) && self.quick.net.is_some() {
+            self.quick.shown = true;
+            dos.push(QuickDo::Show { height: q::H });
+        }
         let Some(net) = &self.quick.net else { return dos };
         let open = self.quick.shown;
         let mut says = Vec::new();
@@ -764,6 +784,16 @@ impl Model {
                         pic.thumb = Some((jpeg, pixels, width, height));
                     }
                 }
+                Made::Viewed { id, pixels } => {
+                    if self.quick.decoding_view == Some(id) {
+                        self.quick.decoding_view = None;
+                    }
+                    if self.quick.viewing == Some(id)
+                        && let Some(l) = self.lightbox.as_mut().filter(|l| l.held.is_some())
+                    {
+                        l.decoded(pixels);
+                    }
+                }
             }
         }
         any
@@ -892,6 +922,13 @@ impl Model {
     pub fn quick_open(&mut self, devices: bool) -> Vec<QuickDo> {
         if self.quick.net.is_none() {
             return Vec::new();
+        }
+        // Put by for a picture still open: back as it was (its scroll, what
+        // was typed); what is copied is staged after, as ever.
+        if !devices && std::mem::take(&mut self.quick.aside) {
+            self.quick.reopen = false;
+            self.quick_refresh();
+            return self.quick_show();
         }
         self.quick_refresh();
         // Nothing paired yet (and the first use seen), or asked for: pairing,
@@ -1132,6 +1169,9 @@ impl Model {
         // A search goes with it: the popup opens next time on every beam.
         self.quick.search = None;
         self.quick.hover = None;
+        // Put away on purpose: it doesn't come back for a picture put back.
+        self.quick.aside = false;
+        self.quick.reopen = false;
         // A composition left unsettled goes with it; what was typed stays.
         self.quick.draft.take_marked();
         self.quick.draft_held = false;
@@ -1812,7 +1852,7 @@ impl Model {
                 let card = self.quick.cards.get(i).map(|c| (c.id, c.text.clone()));
                 if let Some((id, name)) = card {
                     match net.read(|e| e.picture(id)) {
-                        Some(bytes) => dos.push(QuickDo::SaveFile { name, bytes }),
+                        Some(bytes) => dos.push(QuickDo::SaveFile { name: kolada_core::files::picture_named(&name, &bytes), bytes }),
                         None => self.quick_say("The picture is still coming."),
                     }
                 }
@@ -1989,7 +2029,9 @@ impl Model {
             self.quick_say("The picture is still coming.");
             return;
         };
-        let path = Path::new(file);
+        // Named for what it is, whatever it was beamed as.
+        let file = kolada_core::files::picture_named(file, &bytes);
+        let path = Path::new(&file);
         let stem = note::file_stem_for(&path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Picture".into()));
         let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
         let picture = (1..).map(|n| self.vault.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} {n}.{ext}") })).find(|p| !p.exists()).unwrap_or_default();
@@ -2212,29 +2254,71 @@ impl Model {
         self.quick.stepped = Some(Instant::now());
     }
 
-    /// A picture card, tapped: the picture full size, in the system's viewer.
-    /// A picture of a card holding several, opened (0 is the first).
-    fn quick_open_tile(&mut self, i: usize, k: usize) -> Vec<QuickDo> {
-        if k == 0 {
-            return self.quick_open_picture(i);
-        }
-        let Some((id, name)) = self.quick.cards.get(i).and_then(|c| c.rest.get(k - 1)).map(|(id, _)| *id).and_then(|id| self.quick.net.as_ref().map(|n| (id, n.read(|e| e.cards().iter().find(|c| c.id == id).map(|c| c.text.clone()).unwrap_or_default())))) else { return Vec::new() };
-        match self.quick.net.as_ref().and_then(|n| n.read(|e| e.picture(id))) {
-            Some(bytes) => vec![QuickDo::OpenFile { name, bytes }],
-            None => {
-                self.quick_say("The picture is still coming.");
-                Vec::new()
-            }
-        }
+    /// A picture card, tapped: the picture full size, in the window.
+    fn quick_open_picture(&mut self, i: usize) -> Vec<QuickDo> {
+        self.quick_open_tile(i, 0)
     }
 
-    fn quick_open_picture(&mut self, i: usize) -> Vec<QuickDo> {
-        let Some((id, name)) = self.quick.cards.get(i).map(|c| (c.id, c.text.clone())) else { return Vec::new() };
-        match self.quick.net.as_ref().and_then(|n| n.read(|e| e.picture(id))) {
-            Some(bytes) => vec![QuickDo::OpenFile { name, bytes }],
-            None => {
-                self.quick_say("The picture is still coming.");
-                Vec::new()
+    /// A card's picture tapped (of one holding several, picture `k`; 0 is
+    /// the first): the window comes forward (restored if it was down) and
+    /// the picture grows out of its middle, full size, in its own viewer
+    /// (`kolada_ui::lightbox`), as a note's picture does; nothing is handed
+    /// to another app. The popup is put by (hidden, nothing let go) and
+    /// comes back as it was once the picture is put back. Sized by the
+    /// picture's own pixels, upright; decoded off this thread at the size
+    /// it shows, turned as its EXIF says, its thumbnail standing in; a
+    /// repeat tap while that goes on starts no other.
+    fn quick_open_tile(&mut self, i: usize, k: usize) -> Vec<QuickDo> {
+        let Some(c) = self.quick.cards.get(i) else { return Vec::new() };
+        let Some((id, (w, h, _, _))) = (if k == 0 { c.picture.as_ref().map(|p| (c.id, p.clone())) } else { c.rest.get(k - 1).cloned() }) else { return Vec::new() };
+        let Some(bytes) = self.quick.net.as_ref().and_then(|n| n.read(|e| e.picture(id))) else {
+            self.quick_say("The picture is still coming.");
+            return Vec::new();
+        };
+        let size = kolada_core::share::upright_dimensions(&bytes).unwrap_or((w, h));
+        let stand_in = self.quick.thumbs.iter().find(|(t, _)| *t == id).map(|(_, p)| p.clone());
+        let lightbox = kolada_ui::lightbox::Lightbox::beamed(size, stand_in);
+        let (vw, vh) = if self.viewport.0 > 0.0 { self.viewport } else { (1200.0, 800.0) };
+        let edge = lightbox.edge(vw, vh, self.scale.max(1.0));
+        // Being decoded already (a tap again meanwhile): it comes when it
+        // is. Nothing is kept once it is put back.
+        if self.quick.decoding_view != Some(id) {
+            {
+                self.quick.decoding_view = Some(id);
+                let images = self.services.images.clone();
+                let tx = self.quick_made();
+                let wake = self.quick.wake.clone();
+                std::thread::spawn(move || {
+                    let raster = images.recode().and_then(|r| r.decode(&bytes, edge)).map(|r| r.oriented(kolada_core::share::orientation(&bytes)));
+                    let _ = tx.send(Made::Viewed { id, pixels: raster.map(|r| Arc::new(pixels_of(&r))) });
+                    if let Some(w) = wake {
+                        w();
+                    }
+                });
+            }
+        }
+        self.lightbox = Some(lightbox);
+        self.quick.viewing = Some(id);
+        let mut dos = Vec::new();
+        if self.quick.shown {
+            self.quick.shown = false;
+            self.quick.aside = true;
+            self.quick.hover = None;
+            dos.push(QuickDo::Hide);
+        }
+        dos.push(QuickDo::BringUp);
+        dos
+    }
+
+    /// A picture opened from Beam was put back: the popup, if it was put
+    /// by for it, comes back as it was on the next `quick_events` (the
+    /// wake asks for one); else the window keeps the keys.
+    pub(super) fn quick_picture_put_back(&mut self) {
+        self.quick.viewing = None;
+        if std::mem::take(&mut self.quick.aside) {
+            self.quick.reopen = true;
+            if let Some(w) = &self.quick.wake {
+                w();
             }
         }
     }
@@ -2380,7 +2464,10 @@ mod tests {
         let words: Vec<String> = shown.texts.iter().map(|t| t.layout.text().to_string()).collect();
         assert!(words.iter().any(|t| t == "Trip"), "the heading, without its #");
         assert!(words.iter().all(|t| !t.contains("![") && !t.starts_with('#')), "no Markdown syntax on the card");
-        assert_eq!(press(&mut r, Hit::Tile(0, 1)), vec![QuickDo::OpenFile { name: "photo.png".into(), bytes: photo.clone() }]);
+        assert_eq!(press(&mut r, Hit::Tile(0, 1)), vec![QuickDo::Hide, QuickDo::BringUp], "full size in the window, nothing for another app");
+        assert_eq!(r.quick.viewing, Some(r.quick.cards[0].rest[0].0));
+        assert!(r.escape());
+        assert_eq!(r.quick_events(), vec![QuickDo::Show { height: q::H }], "Beam back as it was");
         assert_eq!(press(&mut r, Hit::Copy(0)), vec![QuickDo::Copy { text: "# Trip\n![[photo.png]]\n![the way](maps/route.png)\n".into(), secret: false }]);
         r.quick_save(0);
         let saved = other.join("vault");
@@ -3317,13 +3404,287 @@ Gate B, row 14");
         assert_eq!(m.quick.cards[0].kind, Kind::Picture);
         assert_eq!(m.quick.cards[0].picture.as_ref().map(|p| p.3), Some(true), "its bytes are here");
         assert_eq!(press(&mut m, Hit::Copy(0)), vec![QuickDo::CopyPicture(png.clone())]);
-        // A tap on it: full size, in the system's viewer.
-        assert_eq!(press(&mut m, Hit::Card(0)), vec![QuickDo::OpenFile { name: "Whiteboard.png".into(), bytes: png.clone() }]);
+        // A tap on it: full size in the window (never the system's viewer:
+        // 0.5.0 handed it to Windows and the popup closed); put back, the
+        // popup comes back.
+        assert_eq!(press(&mut m, Hit::Card(0)), vec![QuickDo::Hide, QuickDo::BringUp]);
+        assert_eq!(m.quick.viewing, Some(m.quick.cards[0].id));
+        assert!(m.escape());
+        assert_eq!(m.quick_events(), vec![QuickDo::Show { height: q::H }]);
         assert_eq!(press(&mut m, Hit::SaveFile(0)), vec![QuickDo::SaveFile { name: "Whiteboard.png".into(), bytes: png.clone() }]);
         press(&mut m, Hit::SaveNote(0));
         assert_eq!(std::fs::read(dir.join("vault").join("Whiteboard.png")).unwrap(), png);
         assert_eq!(std::fs::read_to_string(dir.join("vault").join("Whiteboard.md")).unwrap().trim_end(), "![[Whiteboard.png]]");
         assert!(m.quick.cards.iter().all(|c| c.id != id), "a saved picture leaves Beam");
+    }
+
+    /// A picture beamed as just "Picture" (a phone's paste): a tap opens it
+    /// full size in the window's own viewer, as a note's picture does, and
+    /// nothing is handed to another app (0.5.0 wrote it out as "Picture",
+    /// with no extension, and Windows asked which app should open it, and
+    /// the popup closed). The popup is put by, nothing of it let go; a key
+    /// or a click puts the picture back and Beam comes back as it was, with
+    /// the keys. Saved, it is "Picture.jpg".
+    #[test]
+    fn a_beamed_picture_opens_full_size_in_the_window_and_beam_comes_back() {
+        let dir = temp("viewer");
+        let (mut m, mut b) = paired(&dir, true);
+        let jpeg: Vec<u8> = [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[5; 64]].concat();
+        b.send(Outgoing::Picture { bytes: jpeg.clone(), mime: "image/jpeg".into(), name: "Picture".into(), width: 4000, height: 3000, thumb: vec![] }, T).unwrap();
+        let t = b.outgoing().into_iter().filter_map(|(_, f)| kolada_sync::frame::Frame::parse(&f)).find(|f| f.t() == "ticket").unwrap();
+        b.frame(kolada_sync::Channel::Group, &kolada_sync::frame::Frame::new("ticket").with("id", t.get("id").unwrap()).with("op", "put").with("exp", T + 1).with("sig", "s").encode(), T);
+        let (blob, sealed) = match b.transfers().pop() {
+            Some(kolada_sync::Transfer::Put { blob, body, .. }) => (blob, body),
+            other => panic!("{other:?}"),
+        };
+        b.put_done(blob, 200, T);
+        m.quick.net.as_ref().unwrap().with(|e, _| {
+            assert!(deliver(&mut b, e, 1));
+            e.got(blob, Some(sealed));
+        });
+        assert!(!m.quick_open(false).is_empty());
+        assert_eq!(m.quick.cards[0].text, "Picture.jpg", "named for what it is");
+        let id = m.quick.cards[0].id;
+        // What Beam holds: a link ready to beam (which a popup put away
+        // lets go), what was typed, where its list is.
+        m.quick.draft.insert("half a thought");
+        m.quick_stage(clip("https://kolada.app/docs"));
+        m.quick_frame(q::W as u32, q::H as u32, 1.0);
+        let scroll = m.quick.scroll;
+        // A tap: the popup put by (nothing let go), the window forward, the
+        // picture full size in it; nothing for another app.
+        assert_eq!(press(&mut m, Hit::Card(0)), vec![QuickDo::Hide, QuickDo::BringUp]);
+        assert!(!m.quick_shown() && m.quick.aside);
+        let l = m.lightbox.clone().expect("full size in the window");
+        assert!(l.is_open() && l.held.is_some(), "its pixels the model's");
+        // The popup losing the keys meanwhile lets nothing go.
+        assert!(m.quick_deactivated().is_empty());
+        // A key in the window puts it back; Beam comes back as it was,
+        // with the keys (`Show` takes them).
+        assert!(m.insert("x"));
+        assert!(!m.lightbox.as_ref().unwrap().is_open() && m.quick.reopen);
+        assert_eq!(m.quick_events(), vec![QuickDo::Show { height: q::H }]);
+        assert!(m.quick_shown() && !m.quick.aside);
+        assert_eq!((m.quick.scroll, m.quick.draft.text()), (scroll, "half a thought"), "as it was");
+        assert!(m.quick.ready.as_ref().is_some_and(|r| r.kind == Kind::Link), "what was ready still is");
+        m.quick.ready = None;
+        assert!(m.quick_events().is_empty(), "once");
+        // A click in the window puts it back too (past the double click's time).
+        m.lightbox = None;
+        press(&mut m, Hit::Tile(0, 0));
+        m.lightbox.as_mut().unwrap().opened_at -= kolada_ui::lightbox::DOUBLE_CLICK;
+        assert!(m.pointer_down(5.0, 5.0, 1, false));
+        assert_eq!(m.quick_events(), vec![QuickDo::Show { height: q::H }]);
+        // Beam's keys while the picture is out: Beam back as it was (not
+        // its first page), and what is copied staged; the picture put back
+        // after brings no second Beam.
+        m.lightbox = None;
+        press(&mut m, Hit::Tile(0, 0));
+        m.quick.draft.insert(" more");
+        assert_eq!(m.quick_keys(false, &|| clip("Gate B, row 14")), vec![QuickDo::Show { height: q::H }]);
+        assert!(m.quick_shown() && !m.quick.aside && !m.quick.reopen);
+        assert_eq!(m.quick.draft.text(), "half a thought more", "as it was");
+        assert!(m.quick.ready.as_ref().is_some_and(|r| r.text == "Gate B, row 14"), "the clipboard staged");
+        assert!(m.escape());
+        assert!(m.quick_events().is_empty(), "no second Beam");
+        m.quick.ready = None;
+        // Saved, as a file or a note: with its extension.
+        assert_eq!(press(&mut m, Hit::SaveFile(0)), vec![QuickDo::SaveFile { name: "Picture.jpg".into(), bytes: jpeg.clone() }]);
+        m.quick_save_picture(id, "Picture");
+        assert_eq!(std::fs::read(dir.join("vault").join("Picture.jpg")).unwrap(), jpeg, "a bare name gets its type's extension");
+        assert_eq!(std::fs::read_to_string(dir.join("vault").join("Picture.md")).unwrap().trim_end(), "![[Picture.jpg]]");
+    }
+
+    /// Pictures decoded by their header's size (as a shell's decoder would),
+    /// counting how many it was asked for.
+    struct Decodes(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::services::Images for Decodes {
+        fn decoder(&self) -> Option<Box<dyn kolada_ui::pictures::Decoder>> {
+            None
+        }
+
+        fn recode(&self) -> Option<Box<dyn kolada_core::share::Recode>> {
+            Some(Box::new(Decodes(self.0.clone())))
+        }
+    }
+
+    impl kolada_core::share::Recode for Decodes {
+        fn decode(&self, bytes: &[u8], edge: u32) -> Option<kolada_core::share::Raster> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (w, h) = kolada_core::share::dimensions(bytes)?;
+            let s = (edge as f32 / w.max(h) as f32).min(1.0);
+            let (w, h) = (((w as f32 * s).round() as u32).max(1), ((h as f32 * s).round() as u32).max(1));
+            Some(kolada_core::share::Raster { width: w, height: h, bgra: [0x94, 0x95, 0x0E, 0xFF].repeat((w * h) as usize) })
+        }
+
+        fn encode(&self, _: &kolada_core::share::Raster, _: u8, _: bool) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    /// A JPEG of `w` by `h` (its header only, a frame and a scan), turned
+    /// `turned` by EXIF (1: not at all).
+    fn photo(w: u16, h: u16, turned: u16) -> Vec<u8> {
+        let mut b = vec![0xFF, 0xD8];
+        let mut tiff = b"MM\0\x2a\0\0\0\x08\0\x01".to_vec();
+        tiff.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1]);
+        tiff.extend_from_slice(&turned.to_be_bytes());
+        tiff.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        let exif = [&b"Exif\0\0"[..], &tiff].concat();
+        b.extend_from_slice(&[0xFF, 0xE1]);
+        b.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        b.extend_from_slice(&exif);
+        b.extend_from_slice(&[0xFF, 0xC0, 0, 11, 8]);
+        b.extend_from_slice(&h.to_be_bytes());
+        b.extend_from_slice(&w.to_be_bytes());
+        b.extend_from_slice(&[1, 1, 0x11, 0]);
+        b.extend_from_slice(&[0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0]);
+        b.extend_from_slice(&[0x55; 200]);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        b
+    }
+
+    /// `b` beams `bytes` as a picture of its own to `m`, the whole way.
+    fn beam_picture(m: &mut Model, b: &mut Engine, bytes: &[u8], seq: u64) -> kolada_sync::ItemId {
+        beam_named(m, b, bytes, "Picture", "image/jpeg", seq)
+    }
+
+    /// The same, named `name`, of type `mime`.
+    fn beam_named(m: &mut Model, b: &mut Engine, bytes: &[u8], name: &str, mime: &str, seq: u64) -> kolada_sync::ItemId {
+        let id = b.send(Outgoing::Picture { bytes: bytes.to_vec(), mime: mime.into(), name: name.into(), width: 40, height: 30, thumb: vec![] }, T).unwrap();
+        let t = b.outgoing().into_iter().filter_map(|(_, f)| kolada_sync::frame::Frame::parse(&f)).find(|f| f.t() == "ticket").unwrap();
+        b.frame(kolada_sync::Channel::Group, &kolada_sync::frame::Frame::new("ticket").with("id", t.get("id").unwrap()).with("op", "put").with("exp", T + 1).with("sig", "s").encode(), T);
+        let (blob, sealed) = match b.transfers().pop() {
+            Some(kolada_sync::Transfer::Put { blob, body, .. }) => (blob, body),
+            other => panic!("{other:?}"),
+        };
+        b.put_done(blob, 200, T);
+        m.quick.net.as_ref().unwrap().with(|e, _| {
+            assert!(deliver(b, e, seq));
+            e.got(blob, Some(sealed));
+        });
+        id
+    }
+
+    /// "Save…" in a picture card's menu (the hover menu's item, driven
+    /// here as the pointer would): Meadow.png, Tall.jpg, and a bare
+    /// "Picture" whose bytes are a JPEG, each offered by its right name.
+    /// Saved twice into one folder, the second never overwrites the first.
+    /// (A shell's save dialog asks before replacing a file; what Kolada
+    /// writes itself, `files::save_all`, never replaces one.)
+    #[test]
+    fn save_picture_offers_each_its_right_name_and_never_overwrites() {
+        let dir = temp("save-picture");
+        let (mut m, mut b) = paired(&dir, true);
+        let png = [&[0x89, b'P', b'N', b'G', 13, 10, 26, 10][..], &[3; 200]].concat();
+        let (tall, bare) = (photo(1170, 2532, 1), photo(800, 600, 1));
+        let ids = [beam_named(&mut m, &mut b, &png, "Meadow.png", "image/png", 1), beam_named(&mut m, &mut b, &tall, "Tall.jpg", "image/jpeg", 2), beam_named(&mut m, &mut b, &bare, "Picture", "application/octet-stream", 3)];
+        m.quick_open(false);
+        let mut saved = Vec::new();
+        for (id, bytes) in ids.iter().zip([&png, &tall, &bare]) {
+            let i = m.quick.cards.iter().position(|c| c.id == *id).expect("its card");
+            // The list onto it, as a search result opens it.
+            m.quick.reveal = Some(*id);
+            m.quick_frame(q::W as u32, q::H as u32, 1.0);
+            match press(&mut m, Hit::SaveFile(i)).as_slice() {
+                [QuickDo::SaveFile { name, bytes: b }] => {
+                    assert_eq!(b, bytes);
+                    saved.push((name.clone(), b.clone()));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let names: Vec<&str> = saved.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["Meadow.png", "Tall.jpg", "Picture.jpg"]);
+        let folder = dir.join("saved");
+        let first = kolada_core::files::save_all(&folder, &saved).unwrap();
+        let again = kolada_core::files::save_all(&folder, &saved).unwrap();
+        let file = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(first.iter().map(file).collect::<Vec<_>>(), vec!["Meadow.png", "Tall.jpg", "Picture.jpg"]);
+        assert_eq!(again.iter().map(file).collect::<Vec<_>>(), vec!["Meadow (2).png", "Tall (2).jpg", "Picture (2).jpg"], "a second save beside the first");
+        assert_eq!(std::fs::read(&first[2]).unwrap(), bare, "the first kept");
+    }
+
+    /// Waits (a second at most) for the picture decoded off the UI thread.
+    fn decoded(m: &mut Model) -> Option<kolada_ui::lightbox::Held> {
+        for _ in 0..200 {
+            m.quick_events();
+            if m.quick.decoding_view.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        m.lightbox.as_ref().and_then(|l| l.held.clone())
+    }
+
+    /// A beamed picture full size: sized by its own pixels, upright as its
+    /// EXIF says (an iPhone's portrait photo is stored wide), so it fills
+    /// the window's height on a 2x screen; decoded off the UI thread at
+    /// the size it shows, turned upright, its thumbnail standing in; a tap
+    /// again while that goes on starts no second decode; one that can't be
+    /// decoded says so in the window. Opened with Beam not up, the window
+    /// keeps the keys once it is put back.
+    #[test]
+    fn a_beamed_picture_is_full_size_upright_decoded_once_and_says_when_it_cant_show() {
+        let dir = temp("viewer-size");
+        let (mut m, mut b) = paired(&dir, true);
+        let decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        m.services.images = Arc::new(Decodes(decodes.clone()));
+        m.quick.wake = Some(Arc::new(|| {}));
+        m.frame(2400, 1600, 2.0);
+        let id = beam_picture(&mut m, &mut b, &photo(4032, 3024, 6), 1);
+        m.quick_open(false);
+        assert_eq!(press(&mut m, Hit::Tile(0, 0)), vec![QuickDo::Hide, QuickDo::BringUp]);
+        let l = m.lightbox.clone().unwrap();
+        assert_eq!(l.size, (3024, 4032), "its own size, upright: not its card's 40 by 30");
+        let full = l.full(1200.0, 800.0, 2.0);
+        assert!((full.height() - (800.0 - 64.0)).abs() <= 1.0, "as tall as the window holds: {full:?}");
+        assert_eq!(m.quick.decoding_view, Some(id), "being decoded");
+        // Put back and tapped again while that goes on: no second decode.
+        m.escape();
+        m.quick.reopen = false;
+        m.quick.shown = true;
+        m.quick_open_tile(0, 0);
+        let held = decoded(&mut m).expect("its pixels");
+        let px = held.pixels.expect("decoded");
+        assert_eq!((px.width, px.height), (l.edge(1200.0, 800.0, 2.0) * 3 / 4, l.edge(1200.0, 800.0, 2.0)), "upright, at the size it shows");
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::SeqCst), 1, "decoded once");
+        // Put back, nothing of it is kept (a full-size picture is many
+        // megabytes, and the window may be another size next time): a
+        // third time decodes it anew, at the window's size then.
+        m.escape();
+        m.quick_events();
+        drop(px);
+        assert!(m.lightbox.as_ref().is_some_and(|l| !l.is_open()));
+        m.lightbox = None;
+        m.frame(3200, 2000, 2.0);
+        m.quick_open_tile(0, 0);
+        let again = decoded(&mut m).and_then(|h| h.pixels).expect("decoded again");
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(again.height > 1472, "at the larger window's size ({})", again.height);
+        // One that can't be decoded, with no thumbnail: it says so.
+        m.escape();
+        m.quick_events();
+        let broken = [&[0xFF, 0xD8, 0xFF][..], &[0x01; 300]].concat();
+        let bad = beam_picture(&mut m, &mut b, &broken, 2);
+        m.quick_refresh();
+        let at = m.quick.cards.iter().position(|c| c.id == bad).unwrap();
+        m.quick_open_tile(at, 0);
+        let held = decoded(&mut m).unwrap();
+        assert!(held.failed && held.pixels.is_none());
+        m.lightbox.as_mut().unwrap().step(1.0);
+        let built = m.build(2400, 1600, 2.0);
+        assert!(built.texts.iter().any(|t| t.layout.text() == kolada_ui::lightbox::UNSHOWN), "it says so in the window");
+        assert!(built.pictures.iter().all(|p| p.pixels.width > 1), "no empty picture");
+        // Opened with Beam not up: put back, the window keeps the keys.
+        m.escape();
+        m.quick_events();
+        let _ = m.quick_deactivated();
+        assert!(!m.quick_shown());
+        assert_eq!(m.quick_open_tile(0, 0), vec![QuickDo::BringUp], "nothing to put by");
+        m.escape();
+        assert!(m.quick_events().is_empty(), "Beam stays down");
     }
 
     /// Several pictures picked at once are all ready to beam, each with its
@@ -3366,8 +3727,10 @@ Gate B, row 14");
         assert_eq!(m.quick.cards.len(), 1, "one card");
         assert_eq!(m.quick.cards[0].rest.len(), 1, "holding the rest");
         // Its second picture opens on its own (the sender keeps a copy).
-        let dos = press(&mut m, Hit::Tile(0, 1));
-        assert!(matches!(dos.as_slice(), [QuickDo::OpenFile { name, .. }] if name == "Photo 3.jpg"), "{dos:?}");
+        assert_eq!(press(&mut m, Hit::Tile(0, 1)), vec![QuickDo::Hide, QuickDo::BringUp]);
+        assert_eq!(m.quick.viewing, Some(m.quick.cards[0].rest[0].0));
+        assert!(m.escape());
+        assert_eq!(m.quick_events(), vec![QuickDo::Show { height: q::H }]);
         // Save all: every picture, in order, for the shell's folder; Copy:
         // every picture as files.
         let names = |files: &[(String, Vec<u8>)]| files.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();

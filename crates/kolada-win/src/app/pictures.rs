@@ -296,13 +296,33 @@ impl App {
         self.request_frame();
     }
 
-    /// A click or Esc puts the picture back: true if it was out.
+    /// Esc or a key puts the picture back: true if it was out.
     pub(super) fn close_lightbox(&mut self) -> bool {
         let closed = self.lightbox.as_mut().is_some_and(|l| l.close());
         if closed {
-            self.request_frame();
+            self.lightbox_went();
         }
         closed
+    }
+
+    /// A click on the picture full size puts it back, unless it ends the
+    /// double click that opened it (no flash): true if it went.
+    pub(super) fn click_lightbox(&mut self) -> bool {
+        let double = std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
+        let went = self.lightbox.as_mut().is_some_and(|l| l.click(std::time::Instant::now(), double));
+        if went {
+            self.lightbox_went();
+        }
+        went
+    }
+
+    /// The picture was put back: one opened from Beam brings Beam back as
+    /// it was, if it was up.
+    fn lightbox_went(&mut self) {
+        self.request_frame();
+        if self.lightbox.as_ref().is_some_and(|l| l.held.is_some()) {
+            self.quick_picture_put_back();
+        }
     }
 
     /// A picture is out (or on its way): the page takes no keys.
@@ -380,6 +400,21 @@ impl App {
     }
 }
 
+/// A key that types nothing of itself, so leaves a picture full size out:
+/// a modifier alone, a lock, the volume and media keys.
+pub(super) fn types_nothing(vk: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    [
+        VK_SHIFT, VK_CONTROL, VK_MENU, VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN, VK_APPS,
+        VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
+        VK_VOLUME_MUTE, VK_VOLUME_DOWN, VK_VOLUME_UP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MEDIA_PLAY_PAUSE,
+        VK_LAUNCH_MAIL, VK_LAUNCH_MEDIA_SELECT, VK_LAUNCH_APP1, VK_LAUNCH_APP2,
+        VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_BROWSER_REFRESH, VK_BROWSER_STOP, VK_BROWSER_SEARCH, VK_BROWSER_FAVORITES, VK_BROWSER_HOME,
+    ]
+    .iter()
+    .any(|k| k.0 == vk)
+}
+
 /// A file's name with its extension.
 fn stem_with_ext(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -388,6 +423,45 @@ fn stem_with_ext(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture full size stays out for Caps Lock, Num Lock, Scroll Lock,
+    /// the volume and media keys and a lone modifier; Esc, a letter, an
+    /// arrow, Enter, Backspace and Space put it back. Then, as the window
+    /// sends them (`KeyGate`): the closing key's letter types nothing and
+    /// "Hi" + Backspace right after reach the note.
+    #[test]
+    fn only_a_key_that_types_puts_a_picture_back() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        for k in [VK_CAPITAL, VK_NUMLOCK, VK_SCROLL, VK_VOLUME_UP, VK_VOLUME_MUTE, VK_MEDIA_PLAY_PAUSE, VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN] {
+            assert!(types_nothing(k.0), "{k:?} leaves it out");
+        }
+        for k in [VK_ESCAPE, VK_A, VK_LEFT, VK_RETURN, VK_BACK, VK_SPACE, VK_F5, VK_DELETE] {
+            assert!(!types_nothing(k.0), "{k:?} puts it back");
+        }
+        let (mut keys, mut open) = (kolada_ui::lightbox::KeyGate::default(), true);
+        let mut note = String::new();
+        let mut key = |keys: &mut kolada_ui::lightbox::KeyGate, open: &mut bool, vk: VIRTUAL_KEY, ch: Option<char>| {
+            match keys.down(*open, types_nothing(vk.0)) {
+                kolada_ui::lightbox::KeyIs::Closes => *open = false,
+                kolada_ui::lightbox::KeyIs::Held => {}
+                kolada_ui::lightbox::KeyIs::Page if vk == VK_BACK => note.push('\u{8}'),
+                kolada_ui::lightbox::KeyIs::Page => {}
+            }
+            if let Some(c) = ch
+                && keys.typed(*open)
+            {
+                note.push(c);
+            }
+        };
+        key(&mut keys, &mut open, VK_CAPITAL, None);
+        assert!(open);
+        key(&mut keys, &mut open, VK_ESCAPE, Some('\u{1b}'));
+        assert!(!open);
+        key(&mut keys, &mut open, VK_H, Some('H'));
+        key(&mut keys, &mut open, VK_I, Some('i'));
+        key(&mut keys, &mut open, VK_BACK, None);
+        assert_eq!(note, "Hi\u{8}");
+    }
 
     #[test]
     fn finds_a_free_name() {

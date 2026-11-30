@@ -197,8 +197,11 @@ impl Catch {
                 _ => {}
             }
         }
-        let others = self.engine.devices().iter().filter(|d| d.id != self.engine.device_id()).count();
-        out.push(Frame::new("state").with("paired", self.engine.paired() as u8).with("devices", others).with("wake", self.engine.next_wake().unwrap_or(0)));
+        // The other devices, and their names as the group knows them (only
+        // once its socket has the list), for "Paired with" in Settings.
+        let me = self.engine.device_id();
+        let others: Vec<&str> = self.engine.devices().iter().filter(|d| d.id != me).map(|d| d.name.as_str()).collect();
+        out.push(Frame::new("state").with("paired", self.engine.paired() as u8).with("devices", others.len()).with("names", others.join(", ")).with("wake", self.engine.next_wake().unwrap_or(0)));
     }
 }
 
@@ -235,8 +238,8 @@ mod tests {
 
     /// The extension pairs as any device does: the code opens the pairing
     /// socket, the engine's frames go out on it, and once paired it says
-    /// so and hands over its keys to keep; opened again from them, it is
-    /// still paired.
+    /// so, names the devices it is paired with, and hands over its keys to
+    /// keep; opened again from them, it is still paired.
     #[test]
     fn the_extension_pairs_by_code_and_keeps_its_keys() {
         let mut pc = Engine::open(kolada_sync::SERVER, "desktop", "PC", None, None);
@@ -249,6 +252,8 @@ mod tests {
         let keys = got.iter().rev().find(|f| f.t() == "keys").map(|f| f.body.clone()).unwrap_or_else(|| c.engine().keys_blob());
         let state = got.iter().find(|f| f.t() == "state").unwrap();
         assert_eq!((state.get("paired"), state.get("devices")), (Some("1"), Some("1")));
+        // And whom it is paired with, by name (Settings says it).
+        assert_eq!(state.get("names"), Some("PC"));
         let mut again = Catch::new();
         let state = call(&mut again, Frame::new("open").with("name", "Chrome").body(keys));
         assert_eq!(state.iter().find(|f| f.t() == "state").and_then(|f| f.get("paired")), Some("1"));

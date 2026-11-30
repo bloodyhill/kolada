@@ -7,47 +7,143 @@
 //! The popup itself is a window of `app.rs`'s, drawn by the model.
 
 use std::io::ErrorKind;
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use kolada_app::model::quick::Clip;
 use kolada_app::services::{KeyStore, Link, Socket};
 use tungstenite::client::IntoClientRequest;
+use tungstenite::handshake::HandshakeError;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 /// How long a read waits before the socket is let go for a send.
 const READ_SLICE: Duration = Duration::from_millis(50);
+/// How long after one address the next is tried alongside it (RFC 8305's
+/// connection attempt delay): an IPv6 route that drops everything costs a
+/// quarter of a second, not the minutes the system waits on its own.
+const STAGGER: Duration = Duration::from_millis(250);
+/// How long reaching the server may take, every address tried; then it is
+/// a network error, which the person sees.
+const CONNECT_MOST: Duration = Duration::from_secs(10);
+/// How long the TLS and WebSocket handshakes, and any one send, may take.
+const HANDSHAKE_MOST: Duration = Duration::from_secs(10);
 
 pub struct LinuxSocket;
 
 impl Socket for LinuxSocket {
     fn connect(&self, url: &str, headers: &[(String, String)]) -> Result<Box<dyn Link>, (u16, String)> {
-        // rustls's crypto: ring, once for the process.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut req = url.into_client_request().map_err(|_| (0, String::new()))?;
-        for (k, v) in headers {
-            let (Ok(name), Ok(value)) = (tungstenite::http::HeaderName::from_bytes(k.as_bytes()), v.parse()) else { continue };
-            req.headers_mut().insert(name, value);
+        let started = Instant::now();
+        let got = open(url, headers);
+        // Kolada's log says what went wrong, and where to: never the
+        // request's headers (its keys) or anything sent.
+        if let Err((status, why)) = &got {
+            let host = url.split("://").nth(1).and_then(|r| r.split(['/', '?']).next()).unwrap_or("");
+            let what = if url.contains("/v1/pair") { "pairing" } else { "beam" };
+            let why = if *status == 0 { why.clone() } else { format!("the server said {status}") };
+            super::log::line(&format!("{what}: can't reach {host} after {} ms: {why}", started.elapsed().as_millis()));
         }
-        match tungstenite::connect(req) {
-            Ok((ws, _)) => {
-                let tcp: &TcpStream = match ws.get_ref() {
-                    MaybeTlsStream::Plain(s) => s,
-                    MaybeTlsStream::Rustls(s) => s.get_ref(),
-                    _ => return Err((0, String::new())),
-                };
-                tcp.set_read_timeout(Some(READ_SLICE)).map_err(|_| (0, String::new()))?;
-                Ok(Box::new(LinuxLink { ws: Mutex::new(ws), closed: AtomicBool::new(false) }))
+        got
+    }
+}
+
+/// The socket: the server's addresses raced, TLS and the WebSocket upgrade,
+/// each in its own time. An error's status is 0 when the server was never
+/// reached (with why, for the log), or the server's own answer.
+fn open(url: &str, headers: &[(String, String)]) -> Result<Box<dyn Link>, (u16, String)> {
+    // rustls's crypto: ring, once for the process.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut req = url.into_client_request().map_err(|e| (0, format!("address: {e}")))?;
+    for (k, v) in headers {
+        let (Ok(name), Ok(value)) = (tungstenite::http::HeaderName::from_bytes(k.as_bytes()), v.parse()) else { continue };
+        req.headers_mut().insert(name, value);
+    }
+    let host = req.uri().host().unwrap_or("").trim_matches(['[', ']']).to_string();
+    let port = req.uri().port_u16().unwrap_or(if req.uri().scheme_str() == Some("wss") { 443 } else { 80 });
+    let addrs: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs().map_err(|e| (0, format!("dns: {e}")))?.collect();
+    let tcp = race(&interleave(addrs), CONNECT_MOST).map_err(|e| (0, e))?;
+    let _ = tcp.set_nodelay(true);
+    tcp.set_read_timeout(Some(HANDSHAKE_MOST)).and_then(|_| tcp.set_write_timeout(Some(HANDSHAKE_MOST))).map_err(|e| (0, format!("socket: {e}")))?;
+    match tungstenite::client_tls_with_config(req, tcp, None, None) {
+        Ok((ws, _)) => {
+            let tcp: &TcpStream = match ws.get_ref() {
+                MaybeTlsStream::Plain(s) => s,
+                MaybeTlsStream::Rustls(s) => s.get_ref(),
+                _ => return Err((0, "socket: unknown stream".into())),
+            };
+            tcp.set_read_timeout(Some(READ_SLICE)).map_err(|e| (0, format!("socket: {e}")))?;
+            Ok(Box::new(LinuxLink { ws: Mutex::new(ws), closed: AtomicBool::new(false) }))
+        }
+        Err(HandshakeError::Failure(tungstenite::Error::Http(res))) => {
+            let body = res.body().as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+            Err((res.status().as_u16(), body))
+        }
+        Err(HandshakeError::Failure(e)) => Err((0, format!("handshake: {e}"))),
+        // A read or write that ran out of time mid-handshake.
+        Err(HandshakeError::Interrupted(_)) => Err((0, format!("handshake: no answer in {} s", HANDSHAKE_MOST.as_secs()))),
+    }
+}
+
+/// The addresses in the order to try them: the system's first (its
+/// preference, usually IPv6), then the families alternating (RFC 8305).
+pub(crate) fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let Some(first) = addrs.first().copied() else { return addrs };
+    let (mut same, mut other): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6() == first.is_ipv6());
+    same.reverse();
+    other.reverse();
+    let mut out = Vec::new();
+    while !same.is_empty() || !other.is_empty() {
+        out.extend(same.pop());
+        out.extend(other.pop());
+    }
+    out
+}
+
+/// A connection to the first address that answers: each attempt starts a
+/// `STAGGER` after the one before and they race; the first to connect
+/// wins, the rest are let go. An error says why each failed, or that none
+/// answered within `most`.
+pub(crate) fn race(addrs: &[SocketAddr], most: Duration) -> Result<TcpStream, String> {
+    if addrs.is_empty() {
+        return Err("dns: no address".into());
+    }
+    let deadline = Instant::now() + most;
+    let won = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<(SocketAddr, std::io::Result<TcpStream>)>();
+    for (i, &addr) in addrs.iter().enumerate() {
+        let (tx, won) = (tx.clone(), won.clone());
+        let wait = STAGGER * i as u32;
+        std::thread::Builder::new()
+            .name("beam-connect".into())
+            .spawn(move || {
+                std::thread::sleep(wait);
+                let left = deadline.saturating_duration_since(Instant::now());
+                if won.load(Ordering::Relaxed) || left.is_zero() {
+                    return;
+                }
+                let _ = tx.send((addr, TcpStream::connect_timeout(&addr, left)));
+            })
+            .map_err(|e| format!("connect: {e}"))?;
+    }
+    drop(tx);
+    let mut why = Vec::new();
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((_, Ok(tcp))) => {
+                won.store(true, Ordering::Relaxed);
+                return Ok(tcp);
             }
-            Err(tungstenite::Error::Http(res)) => {
-                let body = res.body().as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
-                Err((res.status().as_u16(), body))
+            Ok((addr, Err(e))) => why.push(format!("{addr} {e}")),
+            Err(_) => {
+                let unanswered = addrs.len() - why.len();
+                if unanswered > 0 {
+                    why.push(format!("{unanswered} address(es) gave no answer in {} s", most.as_secs()));
+                }
+                return Err(format!("connect: {}", why.join("; ")));
             }
-            Err(_) => Err((0, String::new())),
         }
     }
 }
@@ -261,6 +357,59 @@ mod tests {
     #[test]
     fn a_refusal_says_why_and_no_server_is_status_0() {
         assert_eq!(LinuxSocket.connect("ws://127.0.0.1:9/v1/pair/open", &[]).err().map(|e| e.0), Some(0));
+    }
+
+    /// The addresses are tried in the system's order, the families
+    /// alternating: a second IPv6 address waits behind the first IPv4.
+    #[test]
+    fn addresses_alternate_families_from_the_systems_first() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let (v6a, v6b, v4a, v4b) = (a("[2a06:98c1:3120::7]:443"), a("[2a06:98c1:3121::7]:443"), a("188.114.96.7:443"), a("188.114.97.7:443"));
+        assert_eq!(interleave(vec![v6a, v6b, v4a, v4b]), vec![v6a, v4a, v6b, v4b]);
+        assert_eq!(interleave(vec![v4a, v6a, v6b]), vec![v4a, v6a, v6b]);
+        assert_eq!(interleave(vec![]), vec![]);
+    }
+
+    /// GitHub issue #3: a laptop whose IPv6 route drops everything never
+    /// got a code; the connection waited on the first address for minutes.
+    /// Now an address that never answers costs a moment: the next one,
+    /// tried alongside, wins.
+    #[test]
+    fn an_address_that_never_answers_doesnt_hold_up_one_that_does() {
+        // TEST-NET-1 (RFC 5737): routed nowhere, so it never answers.
+        let silent: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let start = Instant::now();
+        let tcp = race(&[silent, server.local_addr().unwrap()], Duration::from_secs(10)).expect("the second address answers");
+        assert_eq!(tcp.peer_addr().unwrap(), server.local_addr().unwrap());
+        assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
+        // None answering is an error in its own time, saying so.
+        let start = Instant::now();
+        let e = race(&[silent], Duration::from_secs(1)).expect_err("nothing answers");
+        assert!(start.elapsed() < Duration::from_secs(3), "took {:?}", start.elapsed());
+        assert!(e.starts_with("connect: "), "{e}");
+    }
+
+    /// A server that takes the connection and then says nothing (a stalled
+    /// TLS or upgrade) is let go in its time, a status of 0, and the log
+    /// says what and why, never the request's keys.
+    #[test]
+    fn a_server_that_never_answers_the_upgrade_is_let_go_and_logged() {
+        let dir = std::env::temp_dir().join(format!("kolada-linux-beam-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        *crate::linux::log::TEST_FILE.lock().unwrap() = Some(dir.join("kolada.log"));
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let held = std::thread::spawn(move || server.accept().map(|(s, _)| { std::thread::sleep(HANDSHAKE_MOST + Duration::from_secs(2)); drop(s) }));
+        let start = Instant::now();
+        let got = LinuxSocket.connect(&format!("ws://127.0.0.1:{port}/v1/pair/open"), &[("x-kolada-sign-pub".into(), "secret-ish".into())]);
+        assert_eq!(got.err().map(|e| e.0), Some(0));
+        assert!(start.elapsed() < HANDSHAKE_MOST + Duration::from_secs(3), "took {:?}", start.elapsed());
+        let log = std::fs::read_to_string(dir.join("kolada.log")).unwrap_or_default();
+        assert!(log.contains(&format!("pairing: can't reach 127.0.0.1:{port} after ")) && log.contains("handshake: no answer"), "{log}");
+        assert!(!log.contains("secret-ish"), "no headers in the log");
+        let _ = held.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Through the real server (KOLADA_SYNC_URL, wss), over this socket:

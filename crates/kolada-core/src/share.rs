@@ -189,6 +189,14 @@ pub fn dimensions(b: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// A picture's size in pixels as it shows, upright: its header's, turned
+/// where its EXIF orientation turns it a quarter (an iPhone's portrait
+/// photo is stored wide).
+pub fn upright_dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    let (w, h) = dimensions(b)?;
+    Some(if (5..=8).contains(&orientation(b)) { (h, w) } else { (w, h) })
+}
+
 /// How a camera says a photo is turned (EXIF orientation, 1 to 8; 1 when it
 /// says nothing): a photo sent without it would show on its side.
 pub fn orientation(b: &[u8]) -> u16 {
@@ -1189,6 +1197,17 @@ mod tests {
         assert_eq!(r.clone().oriented(1), r);
         assert_eq!(orientation(&photo(10, 10, 100, 6)), 6);
         assert_eq!(orientation(&jpeg(10, 10, 100)), 1);
+    }
+
+    /// A portrait photo stored wide and turned by EXIF is as tall as it
+    /// shows; one turned half way, or not at all, keeps its header's size.
+    #[test]
+    fn a_turned_photo_is_its_upright_size() {
+        assert_eq!(upright_dimensions(&photo(4032, 3024, 2000, 6)), Some((3024, 4032)));
+        assert_eq!(upright_dimensions(&photo(4032, 3024, 2000, 8)), Some((3024, 4032)));
+        assert_eq!(upright_dimensions(&photo(4032, 3024, 2000, 3)), Some((4032, 3024)));
+        assert_eq!(upright_dimensions(&jpeg(1170, 2532, 2000)), Some((1170, 2532)));
+        assert_eq!(upright_dimensions(b"not a picture"), None);
     }
 
     #[test]

@@ -677,6 +677,8 @@ pub struct App {
     pub ui: Ui,
     /// A picture opened full size (see `kolada_ui::lightbox`).
     lightbox: Option<kolada_ui::lightbox::Lightbox>,
+    /// Keys around it: the one that puts it back types nothing.
+    lightbox_keys: kolada_ui::lightbox::KeyGate,
     /// The notes as a grid under the note, when that is the view (see
     /// `grid`).
     grid: Option<grid::GridState>,
@@ -1462,6 +1464,7 @@ impl App {
             scrub: None,
             scrub_moving: false,
             lightbox: None,
+            lightbox_keys: kolada_ui::lightbox::KeyGate::default(),
             grid,
             agenda: agenda::State::default(),
             share_card: None,
@@ -2184,19 +2187,24 @@ impl App {
 
     /// A key went down; false if it is not ours.
     fn key(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
+        // A picture full size: Esc or any key puts it back (its character
+        // types nothing), but a modifier alone, a lock or a media key; the
+        // page behind takes none of them. Put back, the next keys are the
+        // page's at once, though it is still on its way back.
+        match self.lightbox_keys.down(self.lightbox_open(), pictures::types_nothing(vk)) {
+            kolada_ui::lightbox::KeyIs::Closes => {
+                self.close_lightbox();
+                return true;
+            }
+            kolada_ui::lightbox::KeyIs::Held => return true,
+            kolada_ui::lightbox::KeyIs::Page => {}
+        }
         // The code typed in Settings > Devices, and a font's name in
         // Settings > Font.
         if !ctrl && (self.code_key(vk) || self.font_key(vk)) {
             return true;
         }
         let k = |key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| key.0 == vk;
-        // A picture full size: Esc puts it back; the page behind takes no keys.
-        if self.lightbox_open() {
-            if k(VK_ESCAPE) {
-                self.close_lightbox();
-            }
-            return true;
-        }
         if self.menu.is_some() {
             return self.menu_key(vk);
         }
@@ -3244,8 +3252,10 @@ impl App {
     /// A typed character, one UTF-16 unit at a time (WM_CHAR). Control
     /// characters arrive as keys instead.
     fn typed(&mut self, unit: u16) {
-        // A picture full size takes no typing: the page is behind it.
-        if self.lightbox_open() {
+        // A picture full size takes no typing: the page is behind it; nor
+        // the letter of the key that put it back (`KeyGate`). What comes
+        // after is typed at once, while it is still going back.
+        if !self.lightbox_keys.typed(self.lightbox_open()) {
             return;
         }
         if self.code_char(unit) {
@@ -4624,7 +4634,7 @@ impl App {
         let hwnd = self.hwnd;
         match target {
             Target::Lightbox => {
-                self.close_lightbox();
+                self.click_lightbox();
             }
             Target::ViewToggle => self.toggle_view(),
             Target::GridSheet | Target::GridBox(_) | Target::GridNote | Target::GridPill => {

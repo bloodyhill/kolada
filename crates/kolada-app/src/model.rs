@@ -2344,9 +2344,10 @@ impl Model {
     }
 
     fn pointer_press(&mut self, x: f32, y: f32, clicks: u32, shift: bool) -> bool {
-        // A picture full size: a click anywhere puts it back.
+        // A picture full size: a click anywhere puts it back (but not the
+        // one ending the double click that opened it).
         if self.lightbox.is_some() {
-            return self.close_lightbox();
+            return self.click_lightbox();
         }
         // The welcome screen: its own controls, and Settings' on it.
         if let Some(done) = self.welcome_click(scene::hit(&self.hits, x, y)) {

@@ -97,6 +97,11 @@ export class Core {
           this.known = devices;
           api.storage.local.set({ devices });
         }
+        // Their names, kept as the group last said them (Settings shows them).
+        if (devices > 0 && f.h.names && f.h.names !== this.names) {
+          this.names = f.h.names;
+          api.storage.local.set({ names: f.h.names });
+        }
         this.state = { paired: f.h.paired === '1', devices: devices || (f.h.paired === '1' ? this.known : 0), wake: Number(f.h.wake) || 0 };
       }
     }
@@ -143,7 +148,11 @@ export function drive(core, done) {
 
 /** The page in `tabId` as the extension reads it (activeTab). */
 export async function readTab(tabId) {
-  const [r] = await api.scripting.executeScript({
+  // A page Catcher may not read can leave the browser silent rather than
+  // saying no: after a few seconds it's read as not readable (a link).
+  let late;
+  const slow = new Promise((_, no) => { late = setTimeout(() => no(new Error('unreadable')), 4000); });
+  const [r] = await Promise.race([slow, api.scripting.executeScript({
     target: { tabId },
     func: () => {
       const sel = getSelection();
@@ -157,7 +166,7 @@ export async function readTab(tabId) {
       }
       return { url: location.href, title: document.title, html: document.documentElement.outerHTML, selHtml, selText };
     },
-  });
+  }).finally(() => clearTimeout(late))]);
   return r.result;
 }
 

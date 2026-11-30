@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/kolada-core", "crates/kolada-editor", "crates/kolada-markdown", "crates/kolada-convert", "crates/kolada-catch", "crates/kolada-assist", "crates/kolada-ai", "crates/kolada-mac", "crates/kolada-app", "crates/kolada-linux", "crates/kolada-text", "crates/kolada-ui", "crates/kolada-win", "crates/kolada-share-render", "crates/kolada-sync"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 publish = false
 

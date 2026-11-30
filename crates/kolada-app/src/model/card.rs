@@ -292,6 +292,14 @@ mod tests {
         std::fs::write(dir.join("Note.md"), "# Note\n\nFirst line.\n").unwrap();
         let mut m = Model::new(dir.clone(), false);
         m.ui.animate = true;
+        // The caret still (as some choose in the OS). With motion on it
+        // blinks by the clock, and the whole frame drawn after the last one
+        // could fall on the other side of a blink: in 28 of 60 runs on a
+        // busy machine the last frame drew it hidden (its off half) and the
+        // whole frame shown, its 2 by 24 pixels the only ones apart; never
+        // a caret drawn and left unpainted. A real blink gets its own frame
+        // (`blink_due`, tested in `motion`).
+        m.set_caret_blink(None);
         let (w, h) = (1600, 1000);
         m.frame(w, h, 1.0);
         let files = [dir.join("cat.png")];
@@ -314,6 +322,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
         assert!(!m.wants_frames(), "the card comes to rest");
+        assert!(!m.ui.caret_hidden, "the caret drawn, solid, by the last frame");
         let shown = m.surface().pixels().to_vec();
         m.surface = Surface::new((1, 1, 96));
         m.frame(w, h, 1.0);

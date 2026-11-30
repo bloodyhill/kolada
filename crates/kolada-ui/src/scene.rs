@@ -1393,7 +1393,7 @@ pub fn build(eng: &Eng, fonts: &Fonts, input: &Input, width: f32, height: f32) -
     chrome::menu(eng, fonts, input, width, height, &mut scene)?;
     chrome::tooltip(eng, fonts, input, width, height, &mut scene)?;
     if let Some(lightbox) = input.lightbox {
-        crate::lightbox::draw(input, lightbox, width, height, &mut scene);
+        crate::lightbox::draw(eng, fonts, input, lightbox, width, height, &mut scene);
     }
     // Checkboxes sit above the text's own area, below the chrome.
     let above_note = scene.hits.iter().position(|(_, t)| *t == Target::Note).map_or(0, |i| i + 1);

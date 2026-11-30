@@ -317,9 +317,31 @@ impl Model {
         true
     }
 
-    /// A click or Esc puts the picture back: true if it was out.
+    /// Esc or a key puts the picture back: true if it was out.
     pub(super) fn close_lightbox(&mut self) -> bool {
-        self.lightbox.as_mut().is_some_and(|l| l.close())
+        let went = self.lightbox.as_mut().is_some_and(|l| l.close());
+        if went {
+            self.lightbox_went();
+        }
+        went
+    }
+
+    /// A click on the picture full size puts it back, unless it ends the
+    /// double click that opened it (no flash). True if it went.
+    pub(super) fn click_lightbox(&mut self) -> bool {
+        let went = self.lightbox.as_mut().is_some_and(|l| l.click(std::time::Instant::now(), kolada_ui::lightbox::DOUBLE_CLICK));
+        if went {
+            self.lightbox_went();
+        }
+        went
+    }
+
+    /// The picture was put back: one opened from Beam brings Beam back as
+    /// it was, if it was up.
+    fn lightbox_went(&mut self) {
+        if self.lightbox.as_ref().is_some_and(|l| l.held.is_some()) {
+            self.quick_picture_put_back();
+        }
     }
 
     /// The line at `at`, if it shows a picture that is there: its start and end.
@@ -615,6 +637,10 @@ mod tests {
         m.frame(2000, 1440, 2.0);
         m.pointer_down(x, y, 2, false);
         m.pointer_up();
+        // The click that ends the double click leaves it out (no flash);
+        // one after the double click's time puts it back.
+        assert!(!m.pointer_down(10.0, 10.0, 1, false) && m.lightbox.as_ref().unwrap().is_open(), "within the double click");
+        m.lightbox.as_mut().unwrap().opened_at -= kolada_ui::lightbox::DOUBLE_CLICK;
         assert!(m.pointer_down(10.0, 10.0, 1, false) && !m.lightbox.as_ref().unwrap().is_open());
         let _ = std::fs::remove_dir_all(&dir);
     }

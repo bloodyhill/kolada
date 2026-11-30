@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Catcher for Kolada",
   "short_name": "Catcher",
-  "version": "0.5.0",
+  "version": "0.5.2",
   "description": "Catch a page, a selection or a link as a note in Kolada, end-to-end encrypted through Beam.",
   "homepage_url": "https://kolada.app/catch/",
   "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },

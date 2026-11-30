@@ -135,8 +135,13 @@ fn a_switchs_rows_fold_on_a_spring_and_snap_with_motion_off() {
     let mut m = opened(&dir);
     m.ui.animate = true;
     click(&mut m, Target::Switch(Setting::Beam));
-    let (s, t) = m.folding().expect("its rows fold away");
-    assert!(s == Setting::Beam && t > 0.5, "they start open and go");
+    // Read at set instants from when they started, not the clock: the same
+    // under any load.
+    let start = m.ui.fold.expect("its rows fold away").1;
+    let (s, t) = m.folding_at(start).unwrap();
+    assert!(s == Setting::Beam && t > 0.99, "they start open");
+    let (_, later) = m.folding_at(start + Duration::from_millis(60)).unwrap();
+    assert!(later < t, "and go");
     assert!(m.wants_frames(), "frames come while they fold");
     m.ui.fold = m.ui.fold.map(|(s, _, on)| (s, Instant::now() - Duration::from_secs(1), on));
     assert!(m.tick() && m.folding().is_none() && m.ui.fold.is_none(), "settled, nothing more is due");

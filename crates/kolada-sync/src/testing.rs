@@ -247,6 +247,27 @@ mod tests {
         assert_eq!(b.picture(pic), Some(vec![1, 2, 3]));
     }
 
+    /// A picture beamed as just "Picture" (a phone's paste, an app before
+    /// 0.5.1) is named for what it is on both devices: its card says
+    /// "Picture.jpg", so what opens or saves it never asks which app.
+    #[test]
+    fn a_picture_beamed_without_an_extension_gets_its_types() {
+        let mut a = Engine::open("https://sync.kolada.app", "android", "Phone", None, None);
+        let mut b = Engine::open("https://sync.kolada.app", "desktop", "PC", None, None);
+        pair(&mut a, "android", &mut b, "desktop");
+        let jpeg = [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[7; 400]].concat();
+        let id = deliver_picture(&mut a, &mut b, 1, Outgoing::Picture { bytes: jpeg.clone(), mime: "image/jpeg".into(), name: "Picture".into(), width: 40, height: 30, thumb: vec![] }, T).expect("it went");
+        let name = |e: &Engine, id: crate::ItemId| e.cards().iter().find(|c| c.id == id).map(|c| c.text.clone());
+        assert_eq!(name(&a, id).as_deref(), Some("Picture.jpg"), "named for its bytes as it goes");
+        assert_eq!(name(&b, id).as_deref(), Some("Picture.jpg"));
+        assert_eq!(b.picture(id), Some(jpeg));
+        // One whose bytes say nothing, from a sender that named it bare:
+        // its type gives the extension where it arrives.
+        let id = deliver_picture(&mut a, &mut b, 2, Outgoing::Picture { bytes: vec![1, 2, 3], mime: "image/png".into(), name: "Picture".into(), width: 1, height: 1, thumb: vec![] }, T).expect("it went");
+        assert_eq!(name(&b, id).as_deref(), Some("Picture.png"));
+        assert_eq!(name(&a, id).as_deref(), Some("Picture"), "the sender names it by its bytes alone");
+    }
+
     /// A code shown runs out after its five minutes: pairing is idle again,
     /// so its QR goes with it, and the reason is said.
     #[test]
@@ -548,5 +569,27 @@ caught: 2026-11-09T10:00
         let again = a.resend(first, T + 1).expect("again");
         assert_eq!(a.note_pictures(again).len(), 2);
         assert!(a.cards().iter().all(|c| c.id != first && c.picture.as_ref().is_none_or(|p| p.note != Some(first))), "the old ones go");
+    }
+
+    /// Pictures beamed together, each named just "Picture" (or nothing):
+    /// every one of them, the second on too, is named for what it is on
+    /// both devices.
+    #[test]
+    fn pictures_beamed_together_each_keep_a_proper_name() {
+        use crate::{NotePicture, Outgoing};
+        let mut a = Engine::open("https://sync.kolada.app", "android", "Phone", None, None);
+        let mut b = Engine::open("https://sync.kolada.app", "desktop", "PC", None, None);
+        pair(&mut a, "android", &mut b, "desktop");
+        let jpeg = |fill: u8| [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[fill; 3000]].concat();
+        let png = [&[0x89, b'P', b'N', b'G', 13, 10, 26, 10][..], &[4; 3000]].concat();
+        let pic = |name: &str, bytes: Vec<u8>, mime: &str| NotePicture { name: name.into(), mime: mime.into(), bytes, width: 4, height: 3, thumb: vec![] };
+        let first = a.send(Outgoing::Pictures(vec![pic("Picture", jpeg(1), "image/jpeg"), pic("Picture", jpeg(2), "image/jpeg"), pic("", png, "image/png")]), T).expect("they go");
+        let mut seq = 0;
+        assert_eq!(carry_all(&mut a, &mut b, &mut seq), 3);
+        for e in [&a, &b] {
+            let card = e.cards().into_iter().find(|c| c.id == first).cloned().expect("the card");
+            let rest: Vec<String> = e.note_pictures(first).iter().map(|c| c.text.clone()).collect();
+            assert_eq!((card.text.as_str(), rest), ("Picture.jpg", vec!["Picture.jpg".to_string(), "Picture.png".to_string()]));
+        }
     }
 }

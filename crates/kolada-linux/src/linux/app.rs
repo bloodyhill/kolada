@@ -1510,7 +1510,12 @@ impl App {
                 QuickDo::Url(url) => {
                     outside::open(&url);
                 }
-                QuickDo::BringUp => self.wins[0].raise(),
+                // The window forward, drawn (a beamed picture may be
+                // growing out of it).
+                QuickDo::BringUp => {
+                    self.wins[0].raise();
+                    self.wins[0].changed(true);
+                }
                 QuickDo::Notify { title, text } => kolada_app::services::Notify::notify(&super::notify::LinuxNotify, &title, &text),
                 QuickDo::Keys => self.follow_keys(),
                 QuickDo::PickFile => {
@@ -1563,16 +1568,6 @@ impl App {
                     let copied = paths.is_some_and(|p| self.clipboard.borrow_mut().set_files(&p));
                     if !copied && let Some((_, bytes)) = files.first() {
                         self.clipboard.borrow_mut().set_picture(bytes);
-                    }
-                }
-                // A picture full size: a copy among Kolada's own files (never
-                // the vault), in the desktop's viewer.
-                QuickDo::OpenFile { name, bytes } => {
-                    let Some(dir) = kolada_core::app_data_dir().map(|d| d.join("sync").join("open")) else { continue };
-                    let name: String = name.chars().map(|c| if c == '/' || c == '\0' { '_' } else { c }).collect();
-                    let file = dir.join(if name.is_empty() { "Picture".into() } else { name });
-                    if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&file, &bytes).is_ok() {
-                        outside::open(&file.to_string_lossy());
                     }
                 }
             }

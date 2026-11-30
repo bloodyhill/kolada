@@ -887,18 +887,6 @@ impl QuickView {
                         copy_files(&paths);
                     }
                 }
-                QuickDo::OpenFile { name, bytes } => {
-                    // A picture full size, in Preview, from a copy among the
-                    // app's own files (never the vault).
-                    if let Some(dir) = kolada_core::app_data_dir().map(|d| d.join("sync").join("open")) {
-                        let _ = std::fs::create_dir_all(&dir);
-                        let file = dir.join(std::path::Path::new(&name).file_name().unwrap_or(std::ffi::OsStr::new("Picture.png")));
-                        if std::fs::write(&file, &bytes).is_ok() {
-                            let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
-                            NSWorkspace::sharedWorkspace().openURL(&url);
-                        }
-                    }
-                }
                 QuickDo::CopyPicture(bytes) => {
                     // As the picture, which every app takes, and as a PNG
                     // beside it when it is one.

@@ -8,10 +8,14 @@
 <script type="module" src="popup.js"></script>
 </head>
 <body>
+<button class="gear" id="gear" aria-label="Settings" title="Settings" hidden><svg data-icon="gear"></svg></button>
+
 <main id="pair" hidden>
   <div class="mark"><img src="icons/128.png" alt=""><div class="name">Catcher</div></div>
+  <p class="what">Save pages into Kolada, on all your computers.</p>
+  <p class="how">In Kolada, click <b>Pair a device</b> and type the code here.</p>
   <div class="code" id="cells"></div>
-  <input id="code" class="hidden-input" autocomplete="off" spellcheck="false" maxlength="11" aria-label="Pairing code">
+  <input id="code" class="hidden-input" autocomplete="off" spellcheck="false" autocapitalize="characters" aria-label="Pairing code">
   <button id="go-pair" class="go">Pair</button>
   <div class="said" id="pair-said"></div>
 </main>
@@ -28,5 +32,26 @@
   <button id="go" class="go"><svg data-icon="folder"></svg><span id="go-word">Catch this page</span></button>
   <div class="foot"><span id="into">Into Caught</span><span id="devices"></span></div>
 </main>
+
+<main id="settings" hidden>
+  <div class="head"><button class="back" id="back" aria-label="Back" title="Back"><svg data-icon="back"></svg></button><span>Settings</span></div>
+  <div class="row"><span class="label">Pictures from other sites</span>
+    <div class="seg small" role="radiogroup" id="set-pictures">
+      <button data-v="ask" role="radio">Ask</button><button data-v="always" role="radio">Always</button><button data-v="never" role="radio">Never</button>
+    </div>
+  </div>
+  <div class="row"><span class="label">Catch first</span>
+    <div class="seg small" role="radiogroup" id="set-mode">
+      <button data-v="page" role="radio">Page</button><button data-v="selection" role="radio">Selection</button><button data-v="link" role="radio">Link</button>
+    </div>
+  </div>
+  <div class="row line"><span class="label">Shortcut</span><span class="keys" id="shortcut"></span><button class="plain" id="change-shortcut">Change</button></div>
+  <div class="row" id="shortcut-firefox" hidden><span class="dim">Change it in Add-ons › Manage shortcuts</span></div>
+  <div class="row line" id="paired-row"><span class="label" id="paired-with"></span><button class="plain" id="unpair">Unpair</button></div>
+</main>
+
+<nav class="links" id="links" hidden>
+  <a href="https://kolada.app" target="_blank" rel="noopener">Get Kolada</a><i></i><a href="https://kolada.app/catch/" target="_blank" rel="noopener">How it works</a><i></i><a href="https://kolada.app/privacy/#catcher" target="_blank" rel="noopener">Privacy</a>
+</nav>
 </body>
 </html>

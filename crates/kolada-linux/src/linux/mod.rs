@@ -15,6 +15,7 @@ mod fonts;
 mod images;
 mod instance;
 mod keys;
+mod log;
 mod notify;
 mod outside;
 mod portal;

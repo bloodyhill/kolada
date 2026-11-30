@@ -4264,6 +4264,35 @@ Oat milk, eggs and a loaf of the good bread from the corner
                             assert!(((pill.left + pill.right) / 2.0 - width / 2.0).abs() <= 0.5, "the toolbar's pill centred on the window ({pill:?}), {at}");
                         }
                     }
+                    // A beamed picture open full size (Beam's popup put by):
+                    // wide, tall, and one that can't be shown; over all of the
+                    // chrome, whole and centred in the window with room
+                    // around it, and a click anywhere puts it back.
+                    if matches!(state, "docked" | "focus mac" | "docked linux" | "minimal") {
+                        let thumb = std::sync::Arc::new(crate::pixels::Pixels { width: 30, height: 30, data: vec![0xFF0E9594; 900] });
+                        for (size, failed) in [((6000, 2000), false), ((1170, 2532), false), ((0, 0), true)] {
+                            let mut lb = crate::lightbox::Lightbox::beamed(size, (!failed).then(|| thumb.clone()));
+                            if failed {
+                                lb.decoded(None);
+                            }
+                            while lb.step(1.0 / 60.0) {}
+                            let shown = Input { lightbox: Some(&lb), ..make(None) };
+                            let s = scene::build(&eng, &fonts, &shown, width, height).unwrap();
+                            let (last_rect, last) = *s.hits.last().unwrap();
+                            assert_eq!((last, last_rect), (Target::Lightbox, Rect::new(0.0, 0.0, width, height)), "the picture over everything, {at}");
+                            if failed {
+                                let line = s.texts.iter().find(|t| t.layout.text() == crate::lightbox::UNSHOWN).unwrap_or_else(|| panic!("its line, {at}"));
+                                let ink = line.layout.measure();
+                                assert!(line.x >= 0.0 && line.x + ink.width <= width + 0.5 && line.y >= 0.0 && line.y + 20.0 <= height, "its line in the window, {at}");
+                            } else {
+                                let r = s.pictures.last().unwrap().rect;
+                                assert!(r.left >= 31.0 && r.top >= 31.0 && r.right <= width - 31.0 && r.bottom <= height - 31.0, "{size:?} whole with 32 around it ({r:?}), {at}");
+                                assert!(((r.left + r.right) / 2.0 - width / 2.0).abs() <= 1.0 && ((r.top + r.bottom) / 2.0 - height / 2.0).abs() <= 1.0, "{size:?} centred ({r:?}), {at}");
+                                let (pw, ph) = (size.0 as f32, size.1 as f32);
+                                assert!((r.width() / r.height() - pw / ph).abs() < 0.05 * pw / ph, "{size:?} its shape kept ({r:?}), {at}");
+                            }
+                        }
+                    }
                     checked += 1;
                 }
             }

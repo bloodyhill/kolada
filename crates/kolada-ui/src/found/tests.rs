@@ -165,7 +165,10 @@ fn a_one_line_snippet_is_cut_at_a_word_with_an_ellipsis_at_its_end_either_way() 
     let latin = "Oat milk, eggs, a loaf from the corner bakery and two lemons, then a slow afternoon of baking";
     let arabic = "\u{645}\u{648}\u{639}\u{62F} \u{627}\u{644}\u{627}\u{62C}\u{62A}\u{645}\u{627}\u{639} \u{63A}\u{62F}\u{627}\u{64B} \u{645}\u{639} \u{627}\u{644}\u{641}\u{631}\u{64A}\u{642} \u{641}\u{64A} \u{627}\u{644}\u{645}\u{643}\u{62A}\u{628} \u{627}\u{644}\u{62C}\u{62F}\u{64A}\u{62F} \u{642}\u{628}\u{644} \u{627}\u{644}\u{638}\u{647}\u{631}";
     for (text, rtl) in [(latin, false), (arabic, true)] {
-        for width in [90.0, 140.0, 200.0, 260.0] {
+        // Widths short of the whole line, as each system's fonts set it (a
+        // Mac's Arabic is narrower than Windows').
+        let whole = snippet_line(&eng, text, &format, 2000.0, 20.0).measure().width;
+        for width in [0.35, 0.5, 0.65, 0.8].map(|f| (whole * f).round()) {
             let l = snippet_line(&eng, text, &format, width, 20.0);
             let shown = l.cut_text();
             assert!(shown.ends_with('\u{2026}'), "rtl {rtl} at {width}: cut, with an ellipsis");

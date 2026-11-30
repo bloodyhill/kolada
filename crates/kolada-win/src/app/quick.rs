@@ -146,6 +146,9 @@ struct ReadyPicture {
 enum Made {
     Staged { n: u64, jpeg: Vec<u8>, pixels: Arc<Pixels>, width: u32, height: u32, file: Option<Vec<u8>> },
     Card { id: kolada_sync::ItemId, pixels: Arc<Pixels> },
+    /// A picture opened full size, decoded at the size it shows, upright
+    /// (None: it couldn't be decoded).
+    Viewed { id: kolada_sync::ItemId, pixels: Option<Arc<Pixels>> },
 }
 
 /// A picture to stage: a file's bytes, or the clipboard's bitmap.
@@ -240,6 +243,14 @@ pub struct Quick {
     stepped: Option<Instant>,
     /// The card whose "…" menu is open.
     more: Option<usize>,
+    /// A beamed picture open full size in the window (`kolada_ui::lightbox`),
+    /// by its card; and the one being decoded (a repeat tap starts no
+    /// other). Its full-size pixels live in the lightbox alone.
+    viewing: Option<kolada_sync::ItemId>,
+    decoding_view: Option<kolada_sync::ItemId>,
+    /// The popup was put by for it (hidden, nothing let go): it comes back
+    /// as it was, with the keys, once the picture is put back.
+    pub(super) aside: bool,
 }
 
 impl Default for Quick {
@@ -297,6 +308,9 @@ impl Default for Quick {
             opens: Vec::new(),
             stepped: None,
             more: None,
+            viewing: None,
+            decoding_view: None,
+            aside: false,
         }
     }
 }
@@ -405,6 +419,15 @@ fn picture_type(path: &std::path::Path) -> Option<&'static str> {
         "tif" | "tiff" => "image/tiff",
         _ => return None,
     })
+}
+
+/// The name a picture card's "Save…" offers, named for what it is
+/// whatever it was beamed as ("Picture"), and the extension its dialog
+/// filters on. Windows' save dialog asks before replacing a file.
+fn save_name(name: &str, bytes: &[u8]) -> (String, String) {
+    let name = kolada_core::files::picture_named(name, bytes);
+    let ext = std::path::Path::new(&name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
+    (name, ext)
 }
 
 fn picture_ext(mime: &str) -> &'static str {
@@ -769,28 +792,91 @@ impl App {
         }
     }
 
-    /// A picture card, tapped: the picture full size, in the system's
-    /// viewer, from a copy among the app's own files (never the vault).
+    /// A picture card, tapped: the picture full size, in the window.
     fn open_picture(&mut self, i: usize) {
-        if let Some(id) = self.quick.cards.get(i).map(|c| c.id) {
-            self.open_picture_id(id);
-        }
+        self.open_tile(i, 0);
     }
 
-    /// A picture, full size in the system's viewer: a card's, or one of the
-    /// rest beamed with it.
-    fn open_picture_id(&mut self, id: kolada_sync::ItemId) {
-        let Some(name) = self.quick.net.as_ref().and_then(|n| n.read(|e| e.cards().iter().find(|c| c.id == id).map(|c| c.text.clone()))) else { return };
+    /// A card's picture tapped (of one holding several, picture `k`; 0 is
+    /// the first): the window comes forward (restored if it was minimised
+    /// or hidden) and the picture grows out of its middle, full size, in its
+    /// own viewer (`kolada_ui::lightbox`), as a note's picture does. Nothing
+    /// is handed to another app (0.5.0 wrote it out under its card's name,
+    /// "Picture" with no extension from a phone, and Windows asked which app
+    /// should open it while the popup closed). The popup is put by, nothing
+    /// let go, and comes back as it was once the picture is put back.
+    /// Sized by the picture's own pixels, upright; decoded off the UI thread
+    /// at the size it shows, turned as its EXIF says, its thumbnail
+    /// standing in; a repeat tap while that goes on starts no other.
+    fn open_tile(&mut self, i: usize, k: usize) {
+        let Some(c) = self.quick.cards.get(i) else { return };
+        let Some((id, (w, h, _, _))) = (if k == 0 { c.picture.as_ref().map(|p| (c.id, p.clone())) } else { c.rest.get(k - 1).cloned() }) else { return };
         let Some(bytes) = self.quick.net.as_ref().and_then(|n| n.read(|e| e.picture(id))) else {
             return self.say("The picture is still coming.");
         };
-        let Some(dir) = kolada_core::app_data_dir().map(|d| d.join("sync").join("open")) else { return };
-        let _ = std::fs::create_dir_all(&dir);
-        let file = dir.join(std::path::Path::new(&name).file_name().unwrap_or(std::ffi::OsStr::new("Picture.png")));
-        if std::fs::write(&file, &bytes).is_ok() {
-            self.hide_quick();
-            share::open_file(&file);
+        let size = kolada_core::share::upright_dimensions(&bytes).unwrap_or((w, h));
+        let stand_in = self.quick.thumbs.iter().find(|(t, _)| *t == id).map(|(_, p)| p.clone());
+        let lightbox = kolada_ui::lightbox::Lightbox::beamed(size, stand_in);
+        // The popup put by first: it doesn't sit over the picture, and the
+        // keys it loses let nothing go.
+        if self.quick_open() {
+            self.quick.aside = true;
+            self.quick.hover = None;
+            self.quick.more = None;
+            if let Some(h) = self.quick.window {
+                unsafe {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
+            }
         }
+        self.bring_up();
+        let scale = window::dpi(self.hwnd) as f32 / 96.0;
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd, &mut rc);
+        }
+        let (wd, hd) = ((rc.right - rc.left) as f32 / scale, (rc.bottom - rc.top) as f32 / scale);
+        let edge = lightbox.edge(wd.max(320.0), hd.max(240.0), scale);
+        // Being decoded already (a tap again meanwhile): it comes when it
+        // is. Nothing is kept once it is put back.
+        if self.quick.decoding_view != Some(id) {
+            {
+                self.quick.decoding_view = Some(id);
+                let (tx, hwnd) = (self.quick_made(), crate::Handoff(self.hwnd));
+                std::thread::spawn(move || {
+                    let hwnd = hwnd;
+                    let raster = crate::images::Recoder::new().and_then(|r| r.decode(&bytes, edge)).map(|r| r.oriented(kolada_core::share::orientation(&bytes)));
+                    let _ = tx.send(Made::Viewed { id, pixels: raster.map(|r| Arc::new(pixels_of(&r))) });
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd.0), crate::quick::WM_APP_SYNC, WPARAM(0), LPARAM(0));
+                    }
+                });
+            }
+        }
+        self.lightbox = Some(lightbox);
+        self.quick.viewing = Some(id);
+        self.request_frame();
+    }
+
+    /// A picture opened from Beam was put back: the popup, if it was put by
+    /// for it, comes back as it was (its scroll, its cards, what was typed)
+    /// and takes the keys; else the window keeps them.
+    pub(super) fn quick_picture_put_back(&mut self) {
+        self.quick.viewing = None;
+        if std::mem::take(&mut self.quick.aside) {
+            self.reopen_quick();
+        }
+    }
+
+    /// The popup back where it was put by, as it was.
+    fn reopen_quick(&mut self) {
+        let Some(h) = self.quick_window() else { return };
+        self.quick_place(h, q::H);
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOW);
+            let _ = SetForegroundWindow(h);
+        }
+        self.quick_draw();
     }
 
     /// What Beam's side-menu row and window button show; None while Beam
@@ -1025,6 +1111,17 @@ impl App {
                     self.quick.decoding.retain(|k| *k != id);
                     self.quick.thumbs.push((id, pixels));
                 }
+                Made::Viewed { id, pixels } => {
+                    if self.quick.decoding_view == Some(id) {
+                        self.quick.decoding_view = None;
+                    }
+                    if self.quick.viewing == Some(id)
+                        && let Some(l) = self.lightbox.as_mut().filter(|l| l.held.is_some())
+                    {
+                        l.decoded(pixels);
+                        self.request_frame();
+                    }
+                }
                 Made::Staged { n, jpeg, pixels, width, height, file } => {
                     if let Some(pic) = self.quick.ready.as_mut().and_then(|r| r.picture.iter_mut().chain(r.rest.iter_mut().map(|(_, p)| p)).find(|p| p.n == n)) {
                         if let Some(file) = file {
@@ -1103,6 +1200,14 @@ impl App {
         if self.quick.net.is_none() {
             return;
         }
+        // Put by for a picture still open: back as it was, and what is
+        // copied staged as ever.
+        if std::mem::take(&mut self.quick.aside) {
+            if stage {
+                self.stage_clipboard();
+            }
+            return self.reopen_quick();
+        }
         self.quick_refresh();
         // Nothing paired yet (and the first use seen): pairing, here.
         self.quick.showing = if !self.quick.intro_seen {
@@ -1144,6 +1249,8 @@ impl App {
         self.quick.typing = None;
         self.quick.naming = None;
         self.quick.hover = None;
+        // Put away on purpose: it doesn't come back for a picture put back.
+        self.quick.aside = false;
     }
 
     /// What is on the clipboard, ready to beam: a picture (a screenshot),
@@ -1310,7 +1417,7 @@ impl App {
             return self.say("The picture is still coming.");
         };
         let Some(h) = self.quick.window else { return };
-        let ext = std::path::Path::new(&name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
+        let (name, ext) = save_name(&name, &bytes);
         self.quick.picking = true;
         let to = crate::dialog::save_file(h, "Save the picture", &name, ("Picture", &format!("*.{ext}")), &ext);
         self.quick.picking = false;
@@ -1649,6 +1756,7 @@ impl App {
     }
 
     fn quick_wheel(&mut self, notches: f32) {
+        // Under a picture open full size, the list stays where it is.
         if self.quick.showing == Showing::Main {
             // The newest beams are at the foot: the wheel up goes back in time.
             self.quick.scroll = (self.quick.scroll + notches * WHEEL_STEP).clamp(0.0, self.quick.scroll_max);
@@ -1744,12 +1852,7 @@ impl App {
                 }
             }
             Hit::UnstageAt(k) => self.unstage(k),
-            Hit::Tile(i, k) => {
-                let id = if k == 0 { self.quick.cards.get(i).map(|c| c.id) } else { self.quick.cards.get(i).and_then(|c| c.rest.get(k - 1)).map(|(id, _)| *id) };
-                if let Some(id) = id {
-                    self.open_picture_id(id);
-                }
-            }
+            Hit::Tile(i, k) => self.open_tile(i, k),
             Hit::To(i) => self.quick.chosen = i,
             Hit::Copy(i) => self.copy_clip(i),
             Hit::Open(i) => {
@@ -1969,7 +2072,9 @@ impl App {
             return self.say("The picture is still coming.");
         };
         let dir = PathBuf::from(&self.session.vault);
-        let path = std::path::Path::new(file);
+        // Named for what it is, whatever it was beamed as.
+        let file = kolada_core::files::picture_named(file, &bytes);
+        let path = std::path::Path::new(&file);
         let stem = kolada_core::note::file_stem_for(&path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Picture".into()));
         let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
         let picture = (1..).map(|n| dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} {n}.{ext}") })).find(|p| !p.exists()).unwrap_or_default();
@@ -2327,7 +2432,8 @@ extern "system" fn quick_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_ACTIVATE => {
             if wp.0 & 0xFFFF == 0 {
                 with_app(|a| {
-                    if !a.quick.picking {
+                    // Put by for a picture: nothing is let go.
+                    if !a.quick.picking && !a.quick.aside {
                         a.hide_quick();
                     }
                 });
@@ -2377,6 +2483,26 @@ fn refusal(why: Refusal) -> &'static str {
 mod tests {
     use super::*;
     use crate::watch::Action;
+
+    /// A picture card's "Save…" on Windows offers Meadow.png, Tall.jpg, and
+    /// "Picture.jpg" for a bare "Picture" whose bytes are a JPEG, each
+    /// with its dialog's filter on its extension; the dialog asks before
+    /// replacing a file, and Kolada's own saves never do.
+    #[test]
+    fn save_picture_offers_each_its_right_name() {
+        let png = [&[0x89, b'P', b'N', b'G', 13, 10, 26, 10][..], &[3; 64]].concat();
+        let jpeg = [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[5; 64]].concat();
+        assert_eq!(save_name("Meadow.png", &png), ("Meadow.png".to_string(), "png".to_string()));
+        assert_eq!(save_name("Tall.jpg", &jpeg), ("Tall.jpg".to_string(), "jpg".to_string()));
+        assert_eq!(save_name("Picture", &jpeg), ("Picture.jpg".to_string(), "jpg".to_string()));
+        let dir = std::env::temp_dir().join(format!("kolada-win-save-picture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = vec![(save_name("Picture", &jpeg).0, jpeg.clone())];
+        let first = kolada_core::files::save_all(&dir, &files).unwrap();
+        let again = kolada_core::files::save_all(&dir, &files).unwrap();
+        assert_eq!((first[0].file_name().unwrap().to_string_lossy().into_owned(), again[0].file_name().unwrap().to_string_lossy().into_owned()), ("Picture.jpg".to_string(), "Picture (2).jpg".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Beam's send field takes a Windows text field's keys; Enter, Escape,
     /// Backspace, Ctrl+V and typing stay the popup's.

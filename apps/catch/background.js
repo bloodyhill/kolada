@@ -3,7 +3,9 @@
 
 import { api, catchClip, Core, extract, readTab } from './catch.js';
 
-api.runtime.onInstalled.addListener(() => {
+api.runtime.onInstalled.addListener(({ reason }) => {
+  // The first install only (never an update): how to start, on kolada.app.
+  if (reason === 'install') api.tabs.create({ url: 'https://kolada.app/catch/#start' });
   api.contextMenus.removeAll(() => {
     api.contextMenus.create({ id: 'page', title: 'Catch this page', contexts: ['page'] });
     api.contextMenus.create({ id: 'selection', title: 'Catch selection', contexts: ['selection'] });

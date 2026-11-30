@@ -56,7 +56,8 @@ pub enum Hit {
     /// One of the pictures ready to beam, its ×: it goes, the rest stay
     /// (0 is the first).
     UnstageAt(usize),
-    /// A picture of a card holding several: card, picture (0 is the first).
+    /// A card's picture (of one holding several, each): card, picture (0 is
+    /// the first). A tap opens it full size in the window (`lightbox`).
     Tile(usize, usize),
     /// Who to beam to: everyone (0) or one device (its place + 1).
     To(usize),
@@ -1620,7 +1621,12 @@ fn clip(p: &mut Painter, c: &ClipView, i: usize, r: Rect, m: &Measure, list: Rec
     };
     match (&c.picture, pic_h > 0.0) {
         (Some(pic), true) if !c.more.is_empty() => grid(p, i, pic, c.more, Rect::new(r.left, r.top, r.right, r.top + pic_h)),
-        (Some(pic), true) => cover(p, pic, Rect::new(r.left, r.top, r.right, r.top + pic_h), CARD_RADIUS),
+        (Some(pic), true) => {
+            let at = Rect::new(r.left, r.top, r.right, r.top + pic_h);
+            cover(p, pic, at, CARD_RADIUS);
+            // A tap on the picture itself opens it full size (`lightbox`).
+            p.scene.hits.push((at, Target::Quick(Hit::Tile(i, 0))));
+        }
         _ => {}
     }
     let y = if pic_h > 0.0 { r.top + pic_h + 8.0 } else { r.top + CARD_PAD };
@@ -1631,7 +1637,7 @@ fn clip(p: &mut Painter, c: &ClipView, i: usize, r: Rect, m: &Measure, list: Rec
     if !spent {
         glyph(p, copy, if c.copied { "\u{E73E}" } else { "\u{E8C8}" }, Hit::Copy(i));
     }
-    let hovered = matches!(p.hover, Some(Target::Quick(Hit::Card(k) | Hit::Copy(k) | Hit::More(k) | Hit::ReadMore(k))) if k == i);
+    let hovered = matches!(p.hover, Some(Target::Quick(Hit::Card(k) | Hit::Copy(k) | Hit::More(k) | Hit::ReadMore(k) | Hit::Tile(k, _))) if k == i);
     let more = Rect::new(copy.left - GLYPH, copy.top, copy.left, copy.bottom);
     if hovered || menu {
         let hot = menu || p.hover == Some(Target::Quick(Hit::More(i)));
@@ -2685,6 +2691,28 @@ Boarding at 19:05"] {
         let short = draw(&found, Find { query: Some("studio"), reveal: None }, None, 300.0);
         let field = rect_of(&short, Hit::Search).unwrap();
         assert!(field.width() > 200.0 && field.bottom < 80.0);
+    }
+
+    /// A beamed picture's card: its picture is tapped on its own (it opens
+    /// full size in the window, `lightbox`), and hovering it still shows
+    /// the card's "…".
+    #[test]
+    fn a_beamed_pictures_picture_is_tapped_on_its_own() {
+        let (eng, fonts) = eng_fonts();
+        let px = std::sync::Arc::new(crate::pixels::Pixels { width: 40, height: 30, data: vec![0xFF0E9594; 1200] });
+        let pic = PicView { pixels: Some(px), width: 4000, height: 3000, size: "2.1 MB", ready: true };
+        let cl = [ClipView { kind: Kind::Picture, text: "Picture.jpg", picture: Some(pic), ..clips()[0].clone() }];
+        let view = PopupView { screen: Screen::Main { find: Find::default(), staged: None, to: &["All devices"], chosen: 0, clips: &cl, scroll: 0.0, saved: None, draft: "", selection: None, more: None }, devices: 1, said: None, host: Host::WINDOWS };
+        let s = popup(&eng, &fonts, &view, None, W, H).unwrap();
+        let shown = s.pictures.first().expect("the picture").rect;
+        let tap = rect_of(&s, Hit::Tile(0, 0)).expect("its picture is tapped on its own");
+        assert!(tap.left <= shown.left + 0.5 && tap.right >= shown.right - 0.5 && tap.top <= shown.top + 0.5 && tap.bottom >= shown.bottom - 0.5, "{tap:?} holds {shown:?}");
+        let top = |s: &Scene, x: f32, y: f32| s.hits.iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, t)| *t);
+        let (cx, cy) = ((shown.left + shown.right) / 2.0, (shown.top + shown.bottom) / 2.0);
+        assert_eq!(top(&s, cx, cy), Some(Target::Quick(Hit::Tile(0, 0))), "the picture, not the card");
+        // Hovering the picture still shows the card's "…".
+        let hovered = popup(&eng, &fonts, &view, Some(Target::Quick(Hit::Tile(0, 0))), W, H).unwrap();
+        assert!(rect_of(&hovered, Hit::More(0)).is_some());
     }
 
     /// A caught page's card is quiet: its title over "Caught · site", one

@@ -2004,6 +2004,115 @@ fn dump_quick_send() {
     }
 }
 
+/// A beamed picture tapped in Beam opens full size in the window (on
+/// Windows' fonts and renderer), over the page and all of its chrome: a
+/// wide one and a tall one, at a full window and a side-by-side snap,
+/// graphite and paper, each whole and centred with its shape kept and only
+/// the page's ground around it; one that can't be shown says so in the
+/// middle. `KOLADA_DUMP_DIR` set: `full-<picture>-<size>-<theme>.bmp`.
+#[test]
+fn a_beamed_picture_shows_full_size_in_the_window() {
+    let dw = factory();
+    let fonts = Fonts::new(1.0, 0);
+    // Made-up pictures: a sky, a hill and a sun, round in any shape; teal
+    // on the left of the hill line, so the test can find its edges.
+    let made = |pw: u32, ph: u32| {
+        let data = (0..pw * ph)
+            .map(|i| {
+                let (x, y) = ((i % pw) as f32, (i / pw) as f32);
+                let (u, v) = (x / pw as f32, y / ph as f32);
+                let r = pw.min(ph) as f32 * 0.12;
+                let sun = (x - pw as f32 * 0.75).powi(2) + (y - ph as f32 * 0.25).powi(2) < r * r;
+                let hill = v > 0.62 + 0.06 * (u * 9.0).sin();
+                let (cr, cg, cb) = if sun { (250u32, 220u32, 150u32) } else if hill { (40, 110 + (v * 60.0) as u32, 70) } else { (110 + (v * 80.0) as u32, 165, 215) };
+                0xFF00_0000 | (cr << 16) | (cg << 8) | cb
+            })
+            .collect();
+        std::sync::Arc::new(kolada_ui::pixels::Pixels { width: pw, height: ph, data })
+    };
+    let text = "# Coast weekend\nLeave Friday at nine, before the traffic.\nThe cottage has a woodstove, so bring matches.\n";
+    let lines: Vec<kolada_markdown::Line> = kolada_markdown::lines(text).collect();
+    let dump = std::env::var("KOLADA_DUMP_DIR").ok().map(std::path::PathBuf::from);
+    let scale = 1.5;
+    // A full window, and one snapped to half a 1920-wide screen at 150%.
+    for (size_name, (width, height)) in [("window", (1280.0f32, 800.0f32)), ("snap", (640.0, 1000.0))] {
+        for (name, own, thumb) in [("wide", (6000u32, 2000u32), (900u32, 300u32)), ("tall", (1170, 2532), (370, 800)), ("unshown", (0, 0), (0, 0))] {
+            let mut lb = kolada_ui::lightbox::Lightbox::beamed(own, None);
+            lb.decoded(if thumb.0 > 0 { Some(made(thumb.0, thumb.1)) } else { None });
+            while lb.step(1.0 / 120.0) {}
+            let input = scene::Input { vault_name: "my notes", active_note: "Coast weekend", text, lines: &lines, options: [0; scene::SETTINGS], page_fade: 1.0, sidebar_dock: 1.0, sidebar_show: 1.0, toolbar_dock: 1.0, toolbar_show: 1.0, scale, lightbox: Some(&lb), ..Default::default() };
+            let s = scene::build(&dw, &fonts, &input, width, height).unwrap();
+            let px = ((width * scale) as u32, (height * scale) as u32, (96.0 * scale) as u32);
+            for (theme_name, theme) in [("graphite", &DARK), ("paper", &LIGHT)] {
+                let surface = render(&dw, &s, theme, px, 1);
+                let at = |x: f32, y: f32| surface.pixels[((y * scale) as u32 * px.0 + (x * scale) as u32) as usize] & 0xFF_FFFF;
+                let ground = theme.color(Ink::Page);
+                let label = format!("{name} {size_name} {theme_name}");
+                if name == "unshown" {
+                    let line = s.texts.iter().find(|t| t.layout.text() == kolada_ui::lightbox::UNSHOWN).expect("its line");
+                    assert!((line.y + 10.0 - height / 2.0).abs() <= 1.0, "{label}: in the middle");
+                    assert_eq!(at(8.0, 8.0), ground, "{label}: the page's ground, not an empty picture");
+                } else {
+                    let full = lb.full(width, height, scale);
+                    assert!(full.left >= 31.0 && full.top >= 31.0 && full.right <= width - 31.0 && full.bottom <= height - 31.0, "{label}: whole ({full:?})");
+                    assert!(((full.left + full.right) / 2.0 - width / 2.0).abs() <= 1.0 && ((full.top + full.bottom) / 2.0 - height / 2.0).abs() <= 1.0, "{label}: centred");
+                    // The picture's own sky inside it, at its corners; the
+                    // ground just outside each edge, and in the corners of
+                    // the window (no chrome over or around it).
+                    let sky = at(full.left + 3.0, full.top + 3.0);
+                    assert!(sky != ground && (sky >> 16) > 0x60, "{label}: the picture at its top left ({sky:06X})");
+                    for (x, y) in [(full.left - 3.0, (full.top + full.bottom) / 2.0), (full.right + 3.0, (full.top + full.bottom) / 2.0), ((full.left + full.right) / 2.0, full.top - 3.0), ((full.left + full.right) / 2.0, full.bottom + 3.0), (4.0, 4.0), (width - 4.0, height - 4.0), (width - 4.0, 4.0)] {
+                        assert_eq!(at(x, y), ground, "{label}: ({x}, {y}) is the ground");
+                    }
+                }
+                if let Some(dir) = &dump {
+                    surface.dump(&dir.join(format!("full-{name}-{size_name}-{theme_name}.bmp"))).unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// A picture full size sits in the middle of the window to a device pixel:
+/// rendered, the ground left of it and right of it are no more than one
+/// pixel apart, and above and below too, for a wide, a tall and a square
+/// picture, across window sizes (side-by-side snaps among them) at 100,
+/// 150 and 200%. (The user's alignment rule: a 650-pixel picture in a
+/// 960-pixel snap sat 156 / 154.)
+#[test]
+fn a_picture_full_size_is_centred_to_a_pixel_at_every_size() {
+    let dw = factory();
+    let fonts = Fonts::new(1.0, 0);
+    let solid = std::sync::Arc::new(kolada_ui::pixels::Pixels { width: 8, height: 8, data: vec![0xFF0E_9594; 64] });
+    let mut checked = 0;
+    for scale in [1.0f32, 1.5, 2.0] {
+        for (width, height) in [(1280.0f32, 800.0f32), (640.0, 1000.0), (960.0, 1040.0), (683.0, 768.0), (1366.0, 768.0), (500.0, 700.0), (1707.0, 1067.0), (853.0, 1067.0), (361.0, 333.0)] {
+            for own in [(6000u32, 2000u32), (1170, 2532), (1000, 1000), (4032, 3024), (333, 777)] {
+                let mut lb = kolada_ui::lightbox::Lightbox::beamed(own, Some(solid.clone()));
+                while lb.step(1.0 / 60.0) {}
+                let input = scene::Input { scale, ..Default::default() };
+                // Layers counted from its own overlays, as the chrome's are.
+                let mut s = Scene { in_chrome: true, ..Scene::default() };
+                kolada_ui::lightbox::draw(&dw, &fonts, &input, &lb, width, height, &mut s);
+                let px = ((width * scale).round() as u32, (height * scale).round() as u32, (96.0 * scale) as u32);
+                let surface = render(&dw, &s, &DARK, px, 1);
+                let ink = |x: u32, y: u32| surface.pixels[(y * px.0 + x) as usize] & 0xFF_FFFF == 0x0E9594;
+                let (mid_x, mid_y) = (px.0 / 2, px.1 / 2);
+                let cols: Vec<u32> = (0..px.0).filter(|&x| ink(x, mid_y)).collect();
+                let rows: Vec<u32> = (0..px.1).filter(|&y| ink(mid_x, y)).collect();
+                let at = format!("{own:?} in {width}x{height} at {scale}");
+                let (Some(&l), Some(&r), Some(&t), Some(&b)) = (cols.first(), cols.last(), rows.first(), rows.last()) else { panic!("drawn, {at}") };
+                let (left, right, top, bottom) = (l as i64, (px.0 - 1 - r) as i64, t as i64, (px.1 - 1 - b) as i64);
+                assert!((left - right).abs() <= 1, "left {left} right {right}, {at}");
+                assert!((top - bottom).abs() <= 1, "top {top} bottom {bottom}, {at}");
+                assert_eq!(cols.len() as u32, r - l + 1, "one solid run across, {at}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 3 * 9 * 5);
+}
+
 /// Beam for review, as a designer sees it: the popup empty, while typing,
 /// with a mixed timeline (grouped texts, a long one opened, one cut past
 /// its limit with Read more, a picture, a password; this device's own on
