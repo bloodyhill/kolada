@@ -4,6 +4,12 @@ What changed in each Kolada release, newest first.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-06
+
+### Fixed
+- Linux: pairing gets its messages through, and the last ones always arrive before the connection closes.
+- Android: a pairing code still works for a few minutes after you switch to another app.
+
 ## [0.5.1] - 2026-11-29
 
 ### Fixed

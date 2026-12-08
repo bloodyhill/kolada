@@ -266,7 +266,8 @@ pub trait Socket: Send + Sync {
 
 /// An open socket. One thread receives while another sends.
 pub trait Link: Send + Sync {
-    /// Sends one binary message: whether it went.
+    /// Sends one binary message: whether it was taken (a shell may queue
+    /// it to go out in order; false once the socket is closed or gone).
     fn send(&self, bytes: &[u8]) -> bool;
     /// Waits for the next message; None once the socket is closed.
     fn receive(&self) -> Option<Vec<u8>>;

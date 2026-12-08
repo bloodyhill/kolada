@@ -31,6 +31,8 @@ const STAGGER: Duration = Duration::from_millis(250);
 const CONNECT_MOST: Duration = Duration::from_secs(10);
 /// How long the TLS and WebSocket handshakes, and any one send, may take.
 const HANDSHAKE_MOST: Duration = Duration::from_secs(10);
+/// How many frames a socket holds waiting to go out.
+const QUEUE_MOST: usize = 64;
 
 pub struct LinuxSocket;
 
@@ -54,6 +56,8 @@ impl Socket for LinuxSocket {
 /// each in its own time. An error's status is 0 when the server was never
 /// reached (with why, for the log), or the server's own answer.
 fn open(url: &str, headers: &[(String, String)]) -> Result<Box<dyn Link>, (u16, String)> {
+    let started = Instant::now();
+    let pairing = url.contains("/v1/pair");
     // rustls's crypto: ring, once for the process.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut req = url.into_client_request().map_err(|e| (0, format!("address: {e}")))?;
@@ -75,7 +79,10 @@ fn open(url: &str, headers: &[(String, String)]) -> Result<Box<dyn Link>, (u16, 
                 _ => return Err((0, "socket: unknown stream".into())),
             };
             tcp.set_read_timeout(Some(READ_SLICE)).map_err(|e| (0, format!("socket: {e}")))?;
-            Ok(Box::new(LinuxLink { ws: Mutex::new(ws), closed: AtomicBool::new(false) }))
+            if pairing {
+                super::log::line(&format!("pairing: connected in {} ms", started.elapsed().as_millis()));
+            }
+            Ok(Box::new(LinuxLink::start(ws, pairing)))
         }
         Err(HandshakeError::Failure(tungstenite::Error::Http(res))) => {
             let body = res.body().as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
@@ -148,49 +155,127 @@ pub(crate) fn race(addrs: &[SocketAddr], most: Duration) -> Result<TcpStream, St
     }
 }
 
-/// An open socket: one thread receives while another sends, each holding
-/// it a moment at a time.
+/// An open socket, owned by a thread of its own: it writes what is queued
+/// between short reads, and hands on what arrives. Sends never wait for a
+/// read (GitHub issue #3: with the socket behind one lock, a reader that
+/// took it back at once kept a send waiting for seconds, so the other
+/// device never heard Allow). The queue holds at most `QUEUE_MOST`: a send
+/// past that waits for room, while the socket's write timeout bounds how
+/// long a stuck socket can make it wait.
 struct LinuxLink {
-    ws: Mutex<WebSocket<MaybeTlsStream<TcpStream>>>,
-    closed: AtomicBool,
+    out: Mutex<Option<mpsc::SyncSender<Message>>>,
+    inbox: Mutex<mpsc::Receiver<Vec<u8>>>,
+}
+
+impl LinuxLink {
+    fn start(ws: WebSocket<MaybeTlsStream<TcpStream>>, pairing: bool) -> LinuxLink {
+        let (out, queued) = mpsc::sync_channel::<Message>(QUEUE_MOST);
+        let (arrived, inbox) = mpsc::channel::<Vec<u8>>();
+        let _ = std::thread::Builder::new().name("beam-socket".into()).spawn(move || {
+            let started = Instant::now();
+            let mut tally = Tally { pairing, ..Tally::default() };
+            let why = pump(ws, &queued, &arrived, &mut tally);
+            if pairing {
+                super::log::line(&format!("pairing: socket closed after {} s ({} in, {} out): {why}", started.elapsed().as_secs(), tally.into, tally.out));
+            }
+        });
+        LinuxLink { out: Mutex::new(Some(out)), inbox: Mutex::new(inbox) }
+    }
+
+    /// Queues one frame (waiting for room past `QUEUE_MOST`): false once
+    /// closed here, or once the socket's thread has stopped.
+    fn queue(&self, m: Message) -> bool {
+        self.out.lock().is_ok_and(|o| o.as_ref().is_some_and(|o| o.send(m).is_ok()))
+    }
+}
+
+/// Frames in and out, for the log; a pairing socket's frames are named by
+/// type (`slot`, `joined`, ...), never by what they carry.
+#[derive(Default)]
+struct Tally {
+    pairing: bool,
+    into: usize,
+    out: usize,
+}
+
+impl Tally {
+    fn saw(&mut self, way: &str, bytes: &[u8]) {
+        if way == "in" { self.into += 1 } else { self.out += 1 }
+        if self.pairing {
+            let t = kolada_sync::frame::Frame::parse(bytes).map(|f| f.t().to_string()).unwrap_or_else(|| "?".into());
+            super::log::line(&format!("pairing: frame {way}: {t}"));
+        }
+    }
+}
+
+/// The socket's thread: what is queued goes out, then a short read; until
+/// either side closes. Closed here (the queue's sender let go, by `close`
+/// or the link dropped), everything already queued goes out first, in
+/// order: a `welcome` and `done` sent just before `close` both arrive.
+/// Says why it ended.
+fn pump(mut ws: WebSocket<MaybeTlsStream<TcpStream>>, queued: &mpsc::Receiver<Message>, arrived: &mpsc::Sender<Vec<u8>>, tally: &mut Tally) -> String {
+    loop {
+        loop {
+            match queued.try_recv() {
+                Ok(m) => {
+                    if let Message::Binary(b) = &m {
+                        tally.saw("out", b);
+                    }
+                    if let Err(e) = ws.send(m) {
+                        return format!("send: {e}");
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let _ = ws.close(None);
+                    let _ = ws.flush();
+                    return "closed here".into();
+                }
+            }
+        }
+        match ws.read() {
+            Ok(Message::Binary(b)) => {
+                tally.saw("in", &b);
+                if arrived.send(b.to_vec()).is_err() {
+                    return "nobody reading".into();
+                }
+            }
+            // The server's answer to a ping: heard.
+            Ok(Message::Text(t)) if t.as_str() == "pong" => {
+                if arrived.send(Vec::new()).is_err() {
+                    return "nobody reading".into();
+                }
+            }
+            Ok(Message::Close(f)) => return f.map_or_else(|| "the server closed it".into(), |f| format!("the server closed it ({} {})", u16::from(f.code), f.reason)),
+            Ok(_) => {}
+            // Nothing within the slice: pongs and other answers go out.
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                let _ = ws.flush();
+            }
+            Err(e) => return format!("read: {e}"),
+        }
+    }
 }
 
 impl Link for LinuxLink {
     fn send(&self, bytes: &[u8]) -> bool {
-        !self.closed.load(Ordering::Relaxed) && self.ws.lock().is_ok_and(|mut ws| ws.send(Message::Binary(bytes.to_vec().into())).is_ok())
+        self.queue(Message::Binary(bytes.to_vec().into()))
     }
 
     fn receive(&self) -> Option<Vec<u8>> {
-        loop {
-            if self.closed.load(Ordering::Relaxed) {
-                return None;
-            }
-            let got = self.ws.lock().ok()?.read();
-            match got {
-                Ok(Message::Binary(b)) => return Some(b.to_vec()),
-                // The server's answer to a ping: heard.
-                Ok(Message::Text(t)) if t.as_str() == "pong" => return Some(Vec::new()),
-                Ok(Message::Close(_)) => return None,
-                Ok(_) => {}
-                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    // Its pongs and other answers go out meanwhile.
-                    let _ = self.ws.lock().ok()?.flush();
-                }
-                Err(_) => return None,
-            }
-        }
+        self.inbox.lock().ok()?.recv().ok()
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        if let Ok(mut ws) = self.ws.lock() {
-            let _ = ws.close(None);
-            let _ = ws.flush();
+        // Its thread sends what is queued, then sees the queue end, closes
+        // the socket and stops.
+        if let Ok(mut o) = self.out.lock() {
+            o.take();
         }
     }
 
     fn ping(&self) -> bool {
-        !self.closed.load(Ordering::Relaxed) && self.ws.lock().is_ok_and(|mut ws| ws.send(Message::Text("ping".into())).is_ok())
+        self.queue(Message::Text("ping".into()))
     }
 }
 
@@ -333,6 +418,9 @@ mod x11 {
 mod tests {
     use super::*;
 
+    /// Tests that read the log take turns: it is one file for the process.
+    static LOG_TESTS: Mutex<()> = Mutex::new(());
+
     /// The keys are kept for this user alone (0600, in a 0700 folder),
     /// replaced whole, and read back; none kept reads as none.
     #[test]
@@ -350,6 +438,170 @@ mod tests {
         assert_eq!(mode(&dir.join("sync")), 0o700);
         assert!(!LinuxKeys::new(None).save(b"x"), "no data folder, nothing kept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GitHub issue #3, again in 0.5.1: the laptop showed Allow, but what it
+    /// sent back never reached the phone. One thread waits on the socket
+    /// (the Beam thread's reader) while another sends, as the app does;
+    /// every send reaches the server at once, never held behind the reads.
+    #[test]
+    fn sends_get_through_while_another_thread_waits_to_receive() {
+        let _turn = LOG_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("kolada-linux-beam-sends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        *crate::linux::log::TEST_FILE.lock().unwrap() = Some(dir.join("kolada.log"));
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        // The server reads what comes and says nothing back, as a slot's
+        // socket is quiet while the other device thinks.
+        let (got_tx, got) = mpsc::channel::<usize>();
+        std::thread::spawn(move || {
+            let (s, _) = server.accept().unwrap();
+            let mut ws = tungstenite::accept(s).unwrap();
+            // The slot, as the server hands it out first.
+            ws.send(Message::Binary(kolada_sync::frame::Frame::new("slot").with("slot", "Q7XK").encode().into())).unwrap();
+            let mut n = 0;
+            while let Ok(m) = ws.read() {
+                if m.is_binary() {
+                    n += 1;
+                    let _ = got_tx.send(n);
+                }
+            }
+        });
+        let link: Arc<dyn Link> = Arc::from(LinuxSocket.connect(&format!("ws://127.0.0.1:{port}/v1/pair/open"), &[]).expect("connects"));
+        let reader = link.clone();
+        std::thread::spawn(move || while reader.receive().is_some() {});
+        std::thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        for i in 0..10u8 {
+            assert!(link.send(&[i]), "send {i}");
+        }
+        let mut arrived = 0;
+        while arrived < 10 {
+            match got.recv_timeout(Duration::from_secs(3)) {
+                Ok(n) => arrived = n,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(arrived, 10, "only {arrived} of 10 frames reached the server in {:?}", start.elapsed());
+        // Counted, not timed tight: before, ten took 11 s.
+        assert!(start.elapsed() < Duration::from_secs(3), "the sends took {:?}", start.elapsed());
+        link.close();
+        // The log tells the pairing's steps by frame type, never its slot.
+        let log = || std::fs::read_to_string(dir.join("kolada.log")).unwrap_or_default();
+        let until = Instant::now() + Duration::from_secs(2);
+        while !log().contains("socket closed") && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let log = log();
+        assert!(log.contains("pairing: connected in ") && log.contains("pairing: frame in: slot") && log.contains("pairing: socket closed after "), "{log}");
+        assert!(log.contains("(1 in, 10 out): closed here"), "{log}");
+        assert!(!log.contains("Q7XK"), "no slot in the log");
+        *crate::linux::log::TEST_FILE.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One local server's connections, each read to its end: the binary
+    /// frames that came, and the close's reason if one came.
+    fn listener() -> (u16, mpsc::Receiver<(Vec<Vec<u8>>, Option<String>)>, std::net::TcpListener) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let l = server.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(s) = s else { return };
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let mut ws = tungstenite::accept(s).unwrap();
+                    let mut got = Vec::new();
+                    let why = loop {
+                        match ws.read() {
+                            Ok(Message::Binary(b)) => got.push(b.to_vec()),
+                            Ok(Message::Close(f)) => break Some(f.map(|f| f.reason.to_string()).unwrap_or_default()),
+                            Ok(_) => {}
+                            Err(_) => break None,
+                        }
+                    };
+                    let _ = tx.send((got, why));
+                });
+            }
+        });
+        (port, rx, server)
+    }
+
+    /// The reviewer's case: `welcome` and `done` sent, then `close` at once
+    /// (as the Beam thread does when a pairing ends). Both arrive, in
+    /// order, every time, and then the socket closes.
+    #[test]
+    fn frames_sent_just_before_close_all_arrive_in_order() {
+        let (port, rx, _server) = listener();
+        for round in 0..100 {
+            let link = LinuxSocket.connect(&format!("ws://127.0.0.1:{port}/v1/group"), &[]).expect("connects");
+            assert!(link.send(b"welcome") && link.send(b"done"));
+            link.close();
+            assert!(!link.send(b"late"), "nothing is taken once closed");
+            let (got, why) = rx.recv_timeout(Duration::from_secs(5)).expect("the server's side ends");
+            assert_eq!(got, vec![b"welcome".to_vec(), b"done".to_vec()], "round {round}");
+            assert!(why.is_some(), "round {round}: closed with a close frame, not cut off");
+        }
+    }
+
+    /// A socket dropped without `close` closes too, after what it queued.
+    #[test]
+    fn a_link_dropped_without_close_sends_what_it_has_and_closes() {
+        let (port, rx, _server) = listener();
+        let link = LinuxSocket.connect(&format!("ws://127.0.0.1:{port}/v1/group"), &[]).expect("connects");
+        assert!(link.send(b"last words"));
+        drop(link);
+        let (got, why) = rx.recv_timeout(Duration::from_secs(5)).expect("the server's side ends");
+        assert_eq!(got, vec![b"last words".to_vec()]);
+        assert!(why.is_some(), "closed with a close frame");
+    }
+
+    /// The server closing the socket ends `receive`, a send after it is
+    /// refused, and a pairing socket's log says the server's reason.
+    #[test]
+    fn a_server_that_closes_ends_receive_and_refuses_sends() {
+        let _turn = LOG_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("kolada-linux-beam-closes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        *crate::linux::log::TEST_FILE.lock().unwrap() = Some(dir.join("kolada.log"));
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (s, _) = server.accept().unwrap();
+            let mut ws = tungstenite::accept(s).unwrap();
+            let _ = ws.close(Some(tungstenite::protocol::CloseFrame { code: tungstenite::protocol::frame::coding::CloseCode::Normal, reason: "expired".into() }));
+            while ws.read().is_ok() {}
+        });
+        let link = LinuxSocket.connect(&format!("ws://127.0.0.1:{port}/v1/pair/open"), &[]).expect("connects");
+        let start = Instant::now();
+        assert_eq!(link.receive(), None, "receive ends");
+        assert!(start.elapsed() < Duration::from_secs(3), "took {:?}", start.elapsed());
+        assert!(!link.send(b"after"), "a send after the server closed is refused");
+        let log = std::fs::read_to_string(dir.join("kolada.log")).unwrap_or_default();
+        assert!(log.contains("the server closed it (1000 expired)"), "{log}");
+        *crate::linux::log::TEST_FILE.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server that vanishes (the connection cut, no close) ends
+    /// `receive` and refuses sends after it.
+    #[test]
+    fn a_server_that_vanishes_ends_receive_and_refuses_sends() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (s, _) = server.accept().unwrap();
+            let ws = tungstenite::accept(s).unwrap();
+            drop(ws);
+        });
+        let link = LinuxSocket.connect(&format!("ws://127.0.0.1:{port}/v1/group"), &[]).expect("connects");
+        let start = Instant::now();
+        assert_eq!(link.receive(), None, "receive ends");
+        assert!(start.elapsed() < Duration::from_secs(3), "took {:?}", start.elapsed());
+        assert!(!link.send(b"after"), "a send after the server went is refused");
     }
 
     /// A server that refuses says why (its status and body); none at all is
@@ -395,6 +647,7 @@ mod tests {
     /// says what and why, never the request's keys.
     #[test]
     fn a_server_that_never_answers_the_upgrade_is_let_go_and_logged() {
+        let _turn = LOG_TESTS.lock().unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!("kolada-linux-beam-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         *crate::linux::log::TEST_FILE.lock().unwrap() = Some(dir.join("kolada.log"));
@@ -408,7 +661,64 @@ mod tests {
         let log = std::fs::read_to_string(dir.join("kolada.log")).unwrap_or_default();
         assert!(log.contains(&format!("pairing: can't reach 127.0.0.1:{port} after ")) && log.contains("handshake: no answer"), "{log}");
         assert!(!log.contains("secret-ish"), "no headers in the log");
+        *crate::linux::log::TEST_FILE.lock().unwrap() = None;
         let _ = held.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GitHub issue #3, as the reporter met it: two apps' own Beam threads
+    /// (`kolada_app::quick::Net`) on this socket pair through a server
+    /// (KOLADA_SYNC_URL), one showing the code and allowing, the other
+    /// typing it; then a beam crosses. Each step in its time.
+    #[test]
+    #[ignore = "needs a server: KOLADA_SYNC_URL"]
+    fn two_apps_pair_and_beam_through_a_server_on_their_own_beam_threads() {
+        use kolada_sync::{Engine, Event, Outgoing};
+        let base = std::env::var("KOLADA_SYNC_URL").expect("KOLADA_SYNC_URL");
+        let _turn = LOG_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("kolada-linux-two-apps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let log = dir.join("kolada.log");
+        *crate::linux::log::TEST_FILE.lock().unwrap() = Some(log.clone());
+        let app = |name: &str| {
+            let keys = Arc::new(LinuxKeys::new(Some(dir.join(name))));
+            kolada_app::quick::Net::with_engine(Engine::open(&base, "desktop", name, None, None), Arc::new(LinuxSocket), keys, Arc::new(crate::linux::web::LinuxWeb), Arc::new(|| {}))
+        };
+        let (laptop, phone) = (app("Linux laptop"), app("Other device"));
+        type Seen = [Vec<Event>; 2];
+        fn until(nets: [&kolada_app::quick::Net; 2], seen: &mut Seen, what: &str, secs: u64, done: &dyn Fn(&Seen) -> bool) {
+            let log = crate::linux::log::TEST_FILE.lock().unwrap().clone().unwrap_or_default();
+            let start = Instant::now();
+            loop {
+                seen[0].extend(nets[0].take_events());
+                seen[1].extend(nets[1].take_events());
+                if done(seen) {
+                    eprintln!("{what}: {} ms", start.elapsed().as_millis());
+                    return;
+                }
+                assert!(start.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}; events {:?}; log:
+{}", seen.iter().map(|v| v.iter().map(|e| format!("{e:?}").chars().take(40).collect::<String>()).collect::<Vec<_>>()).collect::<Vec<_>>(), std::fs::read_to_string(&log).unwrap_or_default());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let mut seen: Seen = [Vec::new(), Vec::new()];
+        laptop.with(|e, _| e.show_code());
+        until([&laptop, &phone], &mut seen, "the code", 10, &|s| s[0].iter().any(|e| matches!(e, Event::Code { .. })));
+        let code = seen[0].iter().find_map(|e| if let Event::Code { code, .. } = e { Some(code.clone()) } else { None }).unwrap();
+        // A person reads the code and types it: the server takes a joiner
+        // only once the code's maker has sent its first message.
+        std::thread::sleep(Duration::from_secs(1));
+        phone.with(|e, _| e.enter_code(&code)).unwrap();
+        until([&laptop, &phone], &mut seen, "Allow", 10, &|s| s[0].iter().any(|e| matches!(e, Event::Asks { .. })));
+        laptop.with(|e, now| e.allow(true, now));
+        until([&laptop, &phone], &mut seen, "paired", 15, &|_| phone.read(|e| e.paired() && e.devices().len() == 2) && laptop.read(|e| e.devices().len() == 2));
+        let id = phone.with(|e, now| e.send(Outgoing::Text("From the other device".into()), now)).unwrap();
+        until([&laptop, &phone], &mut seen, "the beam", 10, &|s| s[0].contains(&Event::Arrived(id)));
+        // The throwaway pair parts.
+        let other = phone.read(|e| e.device_id());
+        laptop.with(|e, _| e.remove(other));
+        *crate::linux::log::TEST_FILE.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
