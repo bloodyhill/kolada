@@ -2000,6 +2000,10 @@ impl Model {
     /// part the input method is converting (underlined in the accent).
     pub fn set_marked_converting(&mut self, text: &str, cursor: usize, converting: usize) -> bool {
         let (end, cursor) = (byte_at(text, cursor + converting), byte_at(text, cursor));
+        // A picture full size: the key puts it back, a field's too.
+        if !text.is_empty() && self.close_lightbox() {
+            return true;
+        }
         if self.in_field() {
             return self.query(|q| q.set_marked(text, cursor));
         }
@@ -2010,6 +2014,12 @@ impl Model {
 
     /// The composition is done: `text` is what the input method settled on.
     pub fn commit_marked(&mut self, text: &str) -> bool {
+        // A picture full size: the key puts it back and types nothing, in
+        // a field (the search's) as in the note.
+        if !text.is_empty() && self.close_lightbox() {
+            self.ime_target = None;
+            return true;
+        }
         // Plain typing (the Mac, Linux and iOS hand every key over so, with
         // nothing composed): as `insert` takes it, "/" over the grid, a code
         // in Settings › Devices and a picture full size put back included.

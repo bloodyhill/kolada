@@ -13,6 +13,13 @@ impl Model {
             Some(base) => (format!("{base}:"), true),
             None => (name.to_string(), false),
         };
+        // A picture full size is over everything: a key's command puts it
+        // back and does nothing else, as a typed key does (`insert`), so an
+        // arrow moves no caret unseen and Esc over the grid puts the
+        // picture back first (Windows: `kolada_ui::lightbox::KeyGate`).
+        if self.close_lightbox() {
+            return true;
+        }
         // A drawn menu, then the Today card and the note's past, when open,
         // take the keys.
         if let Some(done) = self.menu_command(&name) {

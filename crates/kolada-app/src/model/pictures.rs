@@ -645,6 +645,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The Mac and Linux hand keys over as AppKit's commands and text: with
+    /// a picture full size (a beamed one opens over anything, the grid and
+    /// the search's field included), any of them puts it back and does
+    /// nothing else, and the next reaches the page at once (Windows:
+    /// `KeyGate`). An arrow moved the caret unseen behind it, Esc over the
+    /// grid left the grid, a letter went into the search's field.
+    #[test]
+    fn every_key_command_puts_a_picture_back_and_the_next_reaches_the_page() {
+        use kolada_ui::lightbox::Lightbox;
+        let dir = scratch("keys");
+        std::fs::write(dir.join("Note.md"), "# T\n\nabc\n").unwrap();
+        let mut m = Model::new(dir.clone(), true);
+        m.frame(2000, 1440, 2.0);
+        let out = |m: &Model| m.lightbox.as_ref().is_some_and(|l| l.is_open());
+        // An arrow: put back, the caret where it was; the next moves it.
+        let abc = m.text().find("abc").unwrap();
+        m.editor.set_selection(Selection::caret(abc));
+        for (name, moves) in [("moveRight:", true), ("moveDownAndModifySelection:", false), ("pageDown:", false), ("selectAll:", false), ("noop:", false)] {
+            m.lightbox = Some(Lightbox::beamed((40, 30), None));
+            let at = m.editor.selection();
+            assert!(m.command(name) && !out(&m), "{name} puts it back");
+            assert_eq!(m.editor.selection(), at, "{name} did nothing else");
+            if moves {
+                assert!(m.command(name));
+                assert_eq!(m.editor.selection().head, abc + 1, "the next {name} reaches the page");
+            }
+        }
+        // Esc while browsing the grid: the picture goes, the grid stays.
+        assert!(m.toggle_view());
+        m.grid.state.as_mut().unwrap().grid.phase = kolada_ui::grid::Phase::Browse;
+        m.lightbox = Some(Lightbox::beamed((40, 30), None));
+        assert!(m.command("cancelOperation:") && !out(&m));
+        assert_eq!(m.grid.state.as_ref().unwrap().grid.phase, kolada_ui::grid::Phase::Browse, "the grid was behind it");
+        assert!(m.toggle_view());
+        // A letter with the search's field focused: put back, nothing in
+        // the field; the next letter is the field's.
+        assert!(m.open_search());
+        m.lightbox = Some(Lightbox::beamed((40, 30), None));
+        assert!(m.commit_marked("x") && !out(&m));
+        assert_eq!(m.search.as_ref().unwrap().query.text(), "", "the closing key typed nothing");
+        assert!(m.commit_marked("y"));
+        assert_eq!(m.search.as_ref().unwrap().query.text(), "y");
+        // An input method starting to compose there puts it back too.
+        m.lightbox = Some(Lightbox::beamed((40, 30), None));
+        assert!(m.set_marked("k", 1) && !out(&m));
+        assert_eq!(m.search.as_ref().unwrap().query.text(), "y");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_touch_screens_chosen_picture_is_sized_replaced_drawn_on_and_deleted() {
         let dir = scratch("touch");

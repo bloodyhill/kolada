@@ -9,6 +9,8 @@ What changed in each Kolada release, newest first.
 ### Fixed
 - Linux: pairing gets its messages through, and the last ones always arrive before the connection closes.
 - Android: a pairing code still works for a few minutes after you switch to another app.
+- Mac: a picture in Beam opens full size in Kolada, and Beam comes back as it was; pictures saved from Beam keep the right extension.
+- Mac: with a picture full size, an arrow, Page Down or Esc puts it back first instead of acting behind it.
 
 ## [0.5.1] - 2026-11-29
 
